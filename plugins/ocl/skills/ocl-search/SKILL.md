@@ -73,7 +73,7 @@ The concept id is a PIH number, never the CIEL number. Concepts fall into three 
 |---|---|---|---|
 | Legacy, imported from OpenMRS | < 20000 | the OpenMRS UUID; CIEL-derived ones keep the CIEL UUID (`145851AAAA…`) | `SAME-AS PIH:<id>`, `SAME-AS CIEL:<ciel id>`, plus SNOMED, ICD-10, etc. |
 | New PIH-only concepts | ≥ 20000 | random UUID | `SAME-AS PIH:<id>` (self-reference) |
-| Cloned from CIEL via `$clone` | ≥ 20000 | usually a new random UUID (some keep the CIEL UUID); names keep CIEL name UUIDs (`…BBBB`) | `SAME-AS CIEL:<ciel id>` (equivalency), copies of CIEL's mappings, and a broken "CIEL:<PIH id>" self-mapping (see the clone bug in workflow 1) |
+| Cloned from CIEL via `$clone` | ≥ 20000 | usually a new random UUID (some keep the CIEL UUID); names keep CIEL name UUIDs (`…BBBB`) | `SAME-AS CIEL:<ciel id>` (equivalency), copies of CIEL's mappings, and `SAME-AS PIH:<id>` (clones made before 2026-11-17 have a "CIEL:<PIH id>" self-mapping instead; see "Old `$clone` bugs" in workflow 1) |
 
 The `SAME-AS` mapping to `/orgs/PIH/sources/PIH/` with the concept's own id is a PIH convention, carried over from OpenMRS reference terms.
 
@@ -122,46 +122,19 @@ The response is keyed by expression, each with a `status` and a `bundle` listing
 
 **Preview first:** `GET /orgs/CIEL/sources/CIEL/concepts/<ID>/$cascade/?mapTypes=Q-AND-A,CONCEPT-SET&cascadeLevels=1` returns a Bundle whose `entry` items are the concepts and mappings that would come along. Escape the `$` in a double-quoted shell string. Check each answer concept against PIH using the mapping search above, and show the user what would be created.
 
-**Known `$clone` bugs** (confirmed Nov 2026, Jira UHM-9636). They're reported to OCL as [ocl_issues#3012](https://github.com/OpenConceptLab/ocl_issues/issues/3012) and [ocl_issues#3013](https://github.com/OpenConceptLab/ocl_issues/issues/3013); check both for a fix before assuming they still happen (`gh issue view <n> -R OpenConceptLab/ocl_issues`). Both are in oclapi2 `core/sources/models.py` (`clone_resources`, `clone_mappings`) and `Mapping.clone()`.
-
-1. **The source URLs are never updated (#3012).** Every copied mapping keeps the original mapping's `from_source_url`, which is CIEL, even though it now starts from a PIH concept. This is cosmetic: the OpenMRS importer never reads `from_source_url`.
-2. **The target is swapped (#3013).** For each copied mapping, `$clone` checks whether PIH already has a `SAME-AS` to the mapping's target. If so, it points the copy at that PIH concept instead. It updates `to_concept_url`, `to_concept_code` and `to_source_name`, but leaves `to_source_url` on the original source. What this does to each kind of mapping:
-
-| CIEL mapping | After the clone | Effect in OpenMRS |
-|---|---|---|
-| `SAME-AS CIEL:<ciel id>` (CIEL's self-mapping) | "CIEL:<PIH id>", pointing at the new concept itself | OpenMRS uses `to_source_name` + code, so it gets `SAME-AS PIH:<id>`, the normal self-mapping. Only OCL looks wrong. |
-| `Q-AND-A` / `CONCEPT-SET` / other concept-to-concept | points at the right PIH concept, but `to_source_url` still says CIEL | None. The importer follows `to_concept_url`. |
-| ICD-10, LOINC, or any external code that exists as a concept in OCL, *when some PIH concept is SAME-AS that code* | points at that PIH concept; **the external code is lost** | Wrong: e.g. `BROADER-THAN PIH:10034` instead of `BROADER-THAN ICD-10-WHO:L28.0`. |
-
-SNOMED, IMO and other codes that aren't concepts in OCL (`to_concept_url` is null) aren't affected. The clone doesn't add a separate, proper `SAME-AS PIH:<id>` self-mapping. The `SELF` mapping in the first row stands in for it.
-
 **After every clone, check it** with the release check (see workflow 5):
 ```bash
 python3 -I <this skill's base directory>/scripts/ocl_release_check.py --concept <new PIH ids…>
 ```
-It's read-only and reads the token from the file. It runs every check: `name-uuids` compares the new concepts' name UUIDs against a PIH database (see "Other clone behavior" below; the first run downloads a snapshot of about 33 MB to `~/.cache/ocl/`), and `clone-mappings` looks for the mapping bugs above. Each finding is an `ERROR` (fix before releasing) or a `WARNING` (report only):
+It's read-only and reads the token from the file. It runs every check, including `name-uuids`, which compares the new concepts' name UUIDs against a PIH database (see "Other clone behavior" below; the first run downloads a snapshot of about 33 MB to `~/.cache/ocl/`). Each finding is an `ERROR` (fix before releasing) or a `WARNING` (report only):
 - **`name-uuids/name-clash` / `name-uuids/dup-name-uuid` (errors):** must be fixed before the next release, because the OpenMRS import will fail. Propose giving that name a new UUID (workflow 3). A `name-clash-handled` warning means the clash is already fixed on servers (e.g. by a distro Liquibase changeset); it's listed in `HANDLED_NAME_CLASHES` in the script.
-- **`clone-mappings/external` (error):** must be fixed. Tell the user, and propose retiring the bad mapping and adding the correct one with the same map type (workflow 4). The script shows two codes:
-  - **"Lost code":** the code that was lost in the clone.
-  - **"CIEL … today":** CIEL's mapping *today*.
 
-  Right after a clone these match. For older clones, CIEL may have changed its mapping since, so if they differ, show the user both and let them choose. Also check whether someone already re-added the correct mapping by hand; if so, only retire the bad one.
-- **`clone-mappings/self` / `no-self-mapping` / `internal` (warnings):** leave them alone, and just mention them. OpenMRS already reads a `SELF` mapping as the usual `SAME-AS PIH:<id>`, and `INTERNAL` mappings point at the right concept. Cleaning these up is on hold until OCL fixes #3012/#3013. Retiring and re-adding them gives each mapping a new ID, which makes every server delete and recreate it on the next import, only to fix fields OpenMRS doesn't use.
+**Old `$clone` bugs (fixed by OCL on 2026-11-17).** Before then, `$clone` rewrote copied mappings (Jira UHM-9636, [ocl_issues#3012](https://github.com/OpenConceptLab/ocl_issues/issues/3012) and [#3013](https://github.com/OpenConceptLab/ocl_issues/issues/3013), fixed by oclapi2#995). Concepts cloned before that date can still show it, in OCL and in exports:
+- copied mappings whose `from_source_url` is CIEL;
+- a "CIEL:<PIH id>" self-mapping (`SAME-AS`, `to_source_url` CIEL, pointing at the concept itself) instead of `SAME-AS PIH:<id>`;
+- `Q-AND-A` / `CONCEPT-SET` mappings whose `to_source_url` is CIEL.
 
-Don't try to fix a mapping in place with `PUT`. It hasn't been tested on these inconsistent records.
-
-**Watch for OCL fixing these bugs.** When run on live concepts (`--concept`, `--unreleased`), the release check ends with an **"OCL fix watch"** section, but only if there's something to report. It shows:
-- **Issue state:** whether ocl_issues#3012 and #3013 are open or closed, from GitHub.
-- **Fresh clones:** for clones made after the issues were filed, whether the bugs still show up. If not, the copied mappings have a PIH `from_source_url`, there are no `SELF` or `EXTERNAL` findings, and the clones get fresh name UUIDs.
-
-If it prints **"POSSIBLE OCL FIX"**, tell the user. Then *suggest*, without doing it unprompted, reviewing whether the skill still needs the related guidance, and whether the `clone-mappings` check can be retired:
-- **#3012:** the from-source note.
-- **#3013:** the `SELF`/`INTERNAL`/`EXTERNAL` handling, and the on-hold cleanup (UHM-9636 step 3), which OCL's fix might also cover.
-- **Name UUIDs:** the name-UUID caveat. Keep the `name-uuids` check anyway, as any manual name edit can still clash.
-
-One clean clone is weak evidence, since that concept may simply not have triggered the bug. So before recommending a change, confirm with a clone that *would* have triggered it, e.g. preview a CIEL concept with an ICD-10 mapping that PIH already has, or check OCL's release notes. Any change to the skill goes through a PR, like other plugin changes.
-
-To audit the whole source, download a released export (workflow 6, steps 1–2) and run the release check with `--export <export.json or zip>`. On 1.8.46 it found 29 external, 932 self and 282 internal problems. It doesn't report the wrong `from_source_url` (#3012), which affects about 3,850 mappings, nearly every mapping a clone has copied.
+None of these affect OpenMRS: the importer uses `to_source_name` + code and `to_concept_url`, never these URLs. Leave them alone. The 29 mappings where a clone replaced an ICD-10 or LOINC code with a PIH concept were fixed in 1.8.58. OCL ran a repair on 2026-11-27 that corrected the current mapping records, but releases and exports are built from mapping *versions*, which keep the old URLs until the mapping is next edited. The release check stopped looking for these in plugin 0.5.4. If a new clone shows any of them again, tell the user.
 
 **Other clone behavior (expected; not a bug, confirmed with the dictionary maintainers):**
 - Names keep their CIEL name UUIDs (`…BBBB`). PIH's auto-UUID for names isn't applied.
@@ -190,6 +163,7 @@ Before creating, search PIH and CIEL for an existing equivalent. If CIEL has one
 `PUT /orgs/PIH/sources/PIH/concepts/<ID>/` with the changed fields; each edit creates a new concept version.
 - **Names and descriptions are replaced as a whole list.** GET the concept first (`?verbose=true`), edit that JSON, and send the full `names`/`descriptions` back. Otherwise you'll silently drop translations.
 - **Mappings** are edited separately, at `/orgs/PIH/sources/PIH/mappings/<MAPPING_ID>/`.
+  A `PUT` there (e.g. `{"to_source_url": "/orgs/PIH/sources/PIH/", "to_concept_code": "<code>", "update_comment": "…"}`) adds a new mapping version and keeps the mapping's id and UUID, so servers update it in place on the next import. Prefer it to retiring and re-adding, which makes every server delete and recreate the mapping. Tested on 18 PIH self-mappings on 2026-11-30.
 - **Retire rather than delete.** `DELETE` on a concept retires it in OCL, and it accepts an `update_comment`.
 
 ### 4. Add a mapping to an external code system

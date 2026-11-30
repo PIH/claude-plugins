@@ -16,7 +16,7 @@ Type this in Claude Code, then start a new session:
 
 | | |
 |---|---|
-| **Skill: `ocl-search`** | Loads automatically when you ask about OCL, CIEL, or PIH concepts. It teaches Claude the OCL API and how the PIH source is organized: ID numbering, mapping conventions, how concept sets are stored, and how to clone from CIEL, create and edit concepts, add mappings, and release source versions safely. Includes a read-only script that checks cloned concepts (or a whole export) for mappings the OCL clone got wrong, and a check that tells you when a newer version of this plugin is available. |
+| **Skill: `ocl-search`** | Loads automatically when you ask about OCL, CIEL, or PIH concepts. It teaches Claude the OCL API and how the PIH source is organized: ID numbering, mapping conventions, how concept sets are stored, and how to clone from CIEL, create and edit concepts, add mappings, and release source versions safely. Includes a read-only release check that finds problems that would break the OpenMRS import, and a check that tells you when a newer version of this plugin is available. |
 | **Command: `/ocl:setup`** | Checks that your OCL API token is set up, and walks you through it if not. |
 
 ## What it can do
@@ -24,7 +24,7 @@ Type this in Claude Code, then start a new session:
 - Search the PIH and CIEL dictionaries, and give you links to view the full concepts in OCL.
 - Show which concept sets a concept belongs to, or what's in a set.
 - Check whether a CIEL concept is already in PIH.
-- Preview, then clone, CIEL concepts into PIH, and check the clone for broken mappings.
+- Preview, then clone, CIEL concepts into PIH, and check the new concepts for problems.
 - Check everything changed since the last release for problems that would break the OpenMRS import, before you release.
 - Create and edit PIH concepts, names, translations and mappings.
 - Release a new version of the PIH source.
@@ -76,13 +76,11 @@ A release that OpenMRS can't import stops the EMR from starting on every server 
 Claude runs a read-only check on every concept changed since the last release, and tells you in plain language what it finds. It looks for:
 
 - **Name clashes:** a concept name whose ID is already used by a different concept on PIH servers, which would make the import fail. These are often names that were removed long ago and that OCL no longer shows. Claude checks them against a copy of a PIH database. The first time, it downloads about 33 MB.
-- **Broken mappings from cloning:** ICD-10 or LOINC codes that cloning from CIEL replaced with a PIH concept.
+- **Mappings to missing concepts:** a mapping whose concept, or whose answer or set member, isn't in PIH (for example, because the concept was deleted from OCL). The import fails on each one.
 
 If it finds a problem, Claude explains it and offers a fix, which it shows you before making any change. Release only once the check comes back clean.
 
 This catches the problems we know about, not every possible import error. If you can, still try the new release on a test server before it goes to live sites.
-
-Each check also watches for OCL fixing the clone bugs it works around (ocl_issues#3012 and #3013). If it looks like OCL has fixed them, Claude will tell you, and suggest updating the plugin to drop checks that are no longer needed. It never makes that change without asking.
 
 **The same check also runs automatically** when the PIH/pihemr "Update OCL export" GitHub Action puts a new release into the distro. If the release has errors, the Action stops and doesn't open a pull request, so the release never reaches servers.
 
