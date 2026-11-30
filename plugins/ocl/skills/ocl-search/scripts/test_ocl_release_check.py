@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ocl_release_check as rc  # noqa: E402
 
-PIH, CIEL = rc.PIH, rc.CIEL
+PIH = rc.PIH
 
 
 def concept(cid, uuid, names, version='1', retired=False):
@@ -37,7 +37,7 @@ class Base(unittest.TestCase):
         self.db = {}  # fake DB snapshot: name uuid -> (concept uuid, name, locale, voided)
         self._orig_db, self._orig_tok = rc.load_db_snapshot, rc.token
         rc.load_db_snapshot = lambda refresh=False: self.db
-        rc.token = lambda: None  # no network: suggest() skips CIEL lookups
+        rc.token = lambda: None  # no network
 
     def tearDown(self):
         rc.load_db_snapshot, rc.token = self._orig_db, self._orig_tok
@@ -89,29 +89,6 @@ class NameUuids(Base):
         code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
         self.assertEqual(code, 1)
         self.assertIn('dup-name-uuid', out)
-
-
-class CloneMappings(Base):
-    def test_external_code_swapped_for_pih_concept_is_an_error(self):
-        icd = '/orgs/WHO/sources/ICD-10-WHO/'
-        concepts = [concept('20001', 'C1', [('Lichen', 'N1')]), concept('10034', 'C2', [('LSC', 'N2')])]
-        maps = [self_map('m0', '20001'), mapping('m1', '20001', 'BROADER-THAN', '10034', icd, f'{PIH}concepts/10034/'),
-                mapping('m2', '10034', 'SAME-AS', 'L28.0', icd, f'{icd}concepts/L28.0/')]
-        e = self.export('e.json', '1.0', concepts, maps)
-        code, out, _ = self.run_check('--export', e, '--checks', 'clone-mappings', '--fail-on', 'error')
-        self.assertEqual(code, 1)
-        self.assertIn('clone-mappings/external', out)
-        self.assertIn('L28.0', out)  # the lost code is reported
-
-    def test_self_and_missing_self_mapping_are_warnings(self):
-        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('X', 'N1')])],
-                        [mapping('m1', '20001', 'SAME-AS', '20001', CIEL, f'{PIH}concepts/20001/')])
-        code, out, _ = self.run_check('--export', e, '--checks', 'clone-mappings', '--fail-on', 'error')
-        self.assertEqual(code, 0)
-        self.assertIn('clone-mappings/self', out)
-        self.assertIn('clone-mappings/no-self-mapping', out)
-        code, _, _ = self.run_check('--export', e, '--checks', 'clone-mappings', '--fail-on', 'warning')
-        self.assertEqual(code, 1)
 
 
 class MissingConcepts(Base):

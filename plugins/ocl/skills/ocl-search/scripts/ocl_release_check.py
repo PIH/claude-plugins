@@ -11,10 +11,6 @@ Checks (see --list-checks):
   name-uuids      UHM-9656. Concept name uuids already used by another concept in PIH databases (incl. voided names,
                   which OCL can't see), or by two PIH concepts. Compared against a PIH database snapshot: the pihcore
                   test DB (openmrs.sql, from 2023), downloaded once and cached in ~/.cache/ocl/.
-  clone-mappings  UHM-9636, OCL ocl_issues#3012/#3013. Mappings that OCL's $clone rewrote: external codes (ICD-10,
-                  LOINC...) replaced by a PIH concept (error); CIEL self-mappings and answer/set mappings with stale
-                  source urls, and concepts >= 20000 with no SAME-AS PIH self-mapping (warnings). On live runs it
-                  also watches for OCL fixing these bugs ("OCL fix watch").
   missing-concepts  1.8.66. Mappings (retired ones too) whose from concept, or whose Q-AND-A / CONCEPT-SET target, is
                   not in PIH, e.g. because the concept was deleted from OCL but its mappings were only retired. The
                   OpenMRS import fails on each one.
@@ -56,7 +52,6 @@ import zipfile
 
 API = 'https://api.openconceptlab.org'
 PIH = '/orgs/PIH/sources/PIH/'
-CIEL = '/orgs/CIEL/sources/CIEL/'
 INTERNAL_TYPES = {'Q-AND-A', 'CONCEPT-SET'}
 DB_SNAPSHOT_URL = ('https://raw.githubusercontent.com/PIH/openmrs-module-pihcore/master/'
                    'api/src/test/resources/event/openmrs.sql')
@@ -136,13 +131,7 @@ class Context:
         self.by_from = {}
         for m in mappings:
             self.by_from.setdefault(m['from_concept_code'], []).append(m)
-        self.extra_reports = []  # extra sections a check wants printed (e.g. the OCL fix watch)
         self.notes = []  # caveats about what was checked (e.g. OCL's search index lagging)
-
-    def mappings_of(self, cid):
-        if cid in self.by_from or not self.live:
-            return self.by_from.get(cid, [])
-        return get(f'{PIH}concepts/{urllib.parse.quote(cid)}/?includeMappings=true').get('mappings') or []
 
 
 def all_mappings_from(cid):
@@ -341,138 +330,6 @@ def check_name_uuids(ctx):
     return findings
 
 
-# ---------------------------------------------------------------- check: clone-mappings
-
-OCL_ISSUES = {
-    3012: 'copied mappings keep the original from_source_url',
-    3013: 'mappings retargeted to an equivalent PIH concept (incl. CIEL self-mapping, external codes)',
-}
-FIX_WATCH_SINCE = '2026-11-05'   # only clones made after the issues were filed tell us about a fix
-CLONE_WINDOW_SECONDS = 300       # a clone creates its concept and mappings within moments of each other
-
-
-def suggest(ctx, m):
-    """For a corrupted external mapping: CIEL's current code, and the code the swapped-in PIH concept is SAME-AS."""
-    tgt = m['to_source_url']
-    ciel_ids = [x['to_concept_code'] for x in ctx.mappings_of(m['from_concept_code'])
-                if x['map_type'] == 'SAME-AS' and source_of(x.get('to_concept_url')) == CIEL and not x.get('retired')]
-    codes = []
-    if token():
-        for ciel_id in ciel_ids:
-            try:
-                for x in get(f'{CIEL}concepts/{urllib.parse.quote(ciel_id)}/?includeMappings=true').get('mappings') or []:
-                    if x.get('to_source_url') == tgt and x['map_type'] == m['map_type'] and not x.get('retired'):
-                        codes.append(x['to_concept_code'])
-            except Exception:
-                pass
-    via = [x['to_concept_code'] for x in ctx.mappings_of(m['to_concept_code'])
-           if x['map_type'] == 'SAME-AS' and x.get('to_source_url') == tgt and not x.get('retired')]
-    return ciel_ids, sorted(set(codes)), sorted(set(via))
-
-
-def check_clone_mappings(ctx):
-    findings = []
-    for m in ctx.mappings:
-        if m.get('retired') or m['from_concept_code'] not in ctx.scope:
-            continue
-        tsu, tcu = m.get('to_source_url'), m.get('to_concept_url')
-        if not (tsu and tcu) or source_of(tcu) != PIH or tsu == PIH:
-            continue
-        cid = m['from_concept_code']
-        f = {'check': 'clone-mappings', 'concept': cid, 'mapping': m['id']}
-        if m['to_concept_code'] == cid:
-            f.update(kind='self', severity='warning',
-                     message=f"mapping {m['id']}: PIH {cid} SAME-AS {short(tsu)}:{cid} (points at itself; source should be PIH)")
-        elif tsu == CIEL or m['map_type'] in INTERNAL_TYPES:
-            f.update(kind='internal', severity='warning',
-                     message=f"mapping {m['id']}: PIH {cid} {m['map_type']} -> PIH {m['to_concept_code']} "
-                             f"(to_source_url says {short(tsu)})")
-        else:
-            ciel_ids, now, lost = suggest(ctx, m)
-            f.update(kind='external', severity='error',
-                     message=f"mapping {m['id']}: PIH {cid} {m['map_type']} {short(tsu)} was rewritten to PIH "
-                             f"{m['to_concept_code']} {name_of(ctx.concepts.get(m['to_concept_code']))}; the {short(tsu)} "
-                             f"code is lost. Lost code: {'/'.join(lost) or '?'}; CIEL {'/'.join(ciel_ids) or '?'} today: "
-                             f"{'/'.join(now) or '(none)'}")
-        findings.append(f)
-    bogus_self = {f['concept'] for f in findings if f['kind'] == 'self'}
-    for cid in sorted(ctx.scope, key=sort_key):
-        c = ctx.concepts.get(cid)
-        if not c or not cid.isdigit() or int(cid) < 20000 or c.get('retired'):
-            continue
-        if not any(x['map_type'] == 'SAME-AS' and x.get('to_source_url') == PIH and x['to_concept_code'] == cid
-                   and not x.get('retired') for x in ctx.by_from.get(cid, [])):
-            findings.append({'check': 'clone-mappings', 'kind': 'no-self-mapping', 'severity': 'warning', 'concept': cid,
-                             'message': f"PIH {cid} {name_of(c)} has no SAME-AS PIH:{cid} self-mapping"
-                                        + (' (it has the bogus CIEL self-mapping instead)' if cid in bogus_self else '')})
-    if ctx.live:
-        ctx.extra_reports.append(fix_watch_report(ctx, findings))
-    return findings
-
-
-def ocl_issue_states():
-    states = {}
-    for n in OCL_ISSUES:
-        try:
-            req = urllib.request.Request(f'https://api.github.com/repos/OpenConceptLab/ocl_issues/issues/{n}',
-                                         headers={'Accept': 'application/vnd.github+json'})
-            with urllib.request.urlopen(req, timeout=10) as r:
-                d = json.load(r)
-            states[n] = (d.get('state'), (d.get('closed_at') or '')[:10])
-        except Exception:  # offline, rate-limited... the watch is best-effort
-            pass
-    return states
-
-
-def fix_watch_report(ctx, findings):
-    """Look at clones made since FIX_WATCH_SINCE for signs that OCL has fixed the clone bugs. Returns text or ''."""
-    from datetime import datetime
-    ts = lambda s: datetime.fromisoformat(s.replace('Z', '+00:00'))  # noqa: E731
-    self_bug = {f['concept'] for f in findings if f['kind'] == 'self'}
-    ext_bug = {f['concept'] for f in findings if f['kind'] == 'external'}
-    clones, ev = [], {'3012': set(), '3013': set(), 'name_uuids': set()}
-    for cid in ctx.scope:
-        c = ctx.concepts.get(cid) or {}
-        if not c.get('created_on') or c['created_on'][:10] < FIX_WATCH_SINCE:
-            continue
-        created = ts(c['created_on'])
-        near = [m for m in ctx.by_from.get(cid, [])
-                if m.get('created_on') and abs((ts(m['created_on']) - created).total_seconds()) < CLONE_WINDOW_SECONDS]
-        equiv = [m for m in near if m['map_type'] == 'SAME-AS' and source_of(m.get('to_concept_url')) == CIEL
-                 and not m.get('to_source_url')]
-        if not equiv:
-            continue  # not a $clone
-        clones.append(cid)
-        copied = [m for m in near if m not in equiv]
-        if copied:
-            ev['3012'].add('still happening' if any(m.get('from_source_url') not in (None, PIH) for m in copied)
-                           else 'looks fixed')
-            ev['3013'].add('still happening' if (cid in self_bug or cid in ext_bug) else 'looks fixed')
-        ev['name_uuids'].add('still CIEL name uuids' if any((n.get('external_id') or '').endswith('BBBBBBBB')
-                                                             for n in c.get('names') or []) else 'fresh name uuids')
-    issues = ocl_issue_states()
-    closed = [n for n, (state, _) in issues.items() if state == 'closed']
-    if not (clones or closed):
-        return ''
-    lines = ['OCL fix watch:']
-    for n, why in OCL_ISSUES.items():
-        st = issues.get(n)
-        lines.append(f"  ocl_issues#{n} ({why}): " + ((st[0] + (f' on {st[1]}' if st[1] else '')) if st
-                                                       else 'state unknown (GitHub not reachable)'))
-    if clones:
-        lines.append(f"  Clones made since {FIX_WATCH_SINCE} that were checked: {' '.join(sorted(clones, key=sort_key))}")
-        lines += [f'    {k}: {", ".join(sorted(v))}' for k, v in ev.items() if v]
-    said = {'3012': 'new clones suggest ocl_issues#3012 is fixed', '3013': 'new clones suggest ocl_issues#3013 is fixed',
-            'name_uuids': "new clones get fresh name uuids instead of keeping CIEL's"}
-    signs = [k for k, v in ev.items() if sorted(v) in (['looks fixed'], ['fresh name uuids'])]
-    if closed or signs:
-        lines.append('  POSSIBLE OCL FIX: ' + '; '.join([f'ocl_issues#{n} is closed' for n in closed]
-                                                       + [said[k] for k in signs]) + '.')
-        lines.append("  Suggest to the user (do not do it unprompted) reviewing whether the release check's clone-mappings "
-                     'check and the skill guidance about it are still needed.')
-    return '\n'.join(lines)
-
-
 # ---------------------------------------------------------------- check: missing-concepts
 
 def check_missing_concepts(ctx):
@@ -525,7 +382,6 @@ def check_missing_concepts(ctx):
 CHECKS = {
     # name: (function, one-line description). Add new checks here; remove ones that are no longer needed.
     'name-uuids': (check_name_uuids, 'concept name uuids that clash with PIH databases or other PIH concepts (UHM-9656)'),
-    'clone-mappings': (check_clone_mappings, "mappings OCL's $clone rewrote (UHM-9636, ocl_issues#3012/#3013)"),
     'missing-concepts': (check_missing_concepts, 'mappings whose from concept, or answer/set-member target, is not in PIH '
                                                  '(1.8.66)'),
 }
@@ -611,9 +467,6 @@ def main(argv=None):
             print(f'NOTE    {n}')
         for f in sorted(findings, key=lambda f: (-SEVERITY[f['severity']], f['check'], sort_key(f['concept']))):
             print(f"{f['severity'].upper():<7} {f['check']}/{f['kind']}: {f['message']}")
-        for r in ctx.extra_reports:
-            if r:
-                print('\n' + r)
     worst = max((SEVERITY[f['severity']] for f in findings), default=0)
     return 1 if a.fail_on != 'never' and worst >= SEVERITY[a.fail_on] else 0
 
