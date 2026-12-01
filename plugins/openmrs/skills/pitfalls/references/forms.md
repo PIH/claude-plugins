@@ -5,7 +5,7 @@ Starred categories (★) recur across many years or many reviews. Read them firs
 ## K1 ★ Edit-mode obs-group matching is heuristic
 Stored obs carry no link to the form field that made them, so edit and view mode rank existing obs groups against the form's schema. A new obs-group feature the matcher does not know puts existing data in the wrong slot, and on save it is voided or duplicated.
 - **While writing:** Any change to what an obs group emits (members, hidden obs, answers) must update the edit-mode matcher in the same change. Add a regression test with two or more sibling groups sharing the grouping concept.
-- **When reviewing:** New obs-group attributes with no change to the matching or ranking code and no `testEditEncounter` or `testViewingEncounter` coverage.
+- **When reviewing:** New obs-group attributes with no change to the matching or ranking code and no `testEditEncounter` or `testViewingEncounter` coverage. For a new rule that rules groups out (a negative rank) or prefers some, list where its inputs come from (the whole form, or only obs inside sibling `<obsgroup>` tags at the same obs-group path), and ask for a test where the form was edited after the data was saved (a field moved, renamed or removed): the old data must still show. A group ranked negative is skipped even in unmatched mode, so it disappears from VIEW and EDIT.
 - **Seen in:** HTML-78, HTML-216 (introduced the ranking algorithm), HTML-806 (repeated groups with checkboxes), HTML-826 (hidden obs ignored by the matcher)
 
 ## K2 ★ Edit round-trip must be lossless

@@ -9,10 +9,10 @@ Everything here is a draft for the user to approve. Write as the user would writ
 - Ask a question when you are not sure. Mark confidence in the private note, not in the comment.
 
 ## Inline comment
-Open with **blocking** or **non-blocking** (use "nit" for taste-level points). Then, in a few lines:
+Open with the severity from SKILL.md's Severity section: **Please resolve before approval** (blocking), **non-blocking**, or **nit** (wording, naming, comments, formatting only; never for behaviour, public API or where code lives). Then, in a few lines:
 1. **What:** the problem at this `file:line`.
 2. **Why:** the consequence, with the category ID or rule (for example C2 from `openmrs:pitfalls`) and a public ref if it helps (an OpenMRS or Bahmni ticket, a docs page).
-3. **Fix:** a concrete suggestion. For a small exact replacement, use a GitHub suggestion block:
+3. **Fix, or what would settle it:** a concrete suggestion. For a blocking point you can't confirm, also say what would settle it (a test, or an explanation of why it can't happen). For a small exact replacement, use a GitHub suggestion block:
 
 ````
 ```suggestion
@@ -23,10 +23,11 @@ replacement lines here
 Use suggestion blocks only when the change is a few lines and exact. Otherwise describe the fix in words or a short snippet. Keep to about 10 inline comments; move the rest to "smaller things".
 
 ## Summary comment
-1. **Verdict** first: approve, comment, or request changes (the user decides; never propose approve with a blocking finding).
-2. **Top 3 to 5 points**, most important first, each one line with a pointer to the inline comment.
-3. **What's good**, one or two lines.
-4. **Smaller things**, a short bullet list of nits and non-blocking points that got no inline comment.
+1. **Verdict** first: approve, comment, or request changes (the user decides; never propose approve with an open blocking finding). If the user sets the verdict themselves, leave out any verdict line.
+2. **Before approval:** the blocking points, each one line with a pointer to the inline comment.
+3. **Other top points**, most important first, up to 3 to 5 in total with the above.
+4. **What's good**, one or two lines.
+5. **Smaller things**, a short bullet list of nits and non-blocking points that got no inline comment.
 
 ## Attribution line
 The summary and the ticket comment start with one italic line, for example:
@@ -70,6 +71,9 @@ Short, for the user only:
 > ```suggestion
 >     criteria.add(Restrictions.between("startDatetime", from, to));
 > ```
+
+**Resolve before approval, unconfirmed** (shared module)
+> **Please resolve before approval** `FormParser.java:40`: `parseCode` is now called for every saved row, not only rows this tag wrote, and it assumes our `ns/field-N` format: `split("/")[1]` throws on a path without `/`. Rows saved by other tools or form engines would then stop this page from opening. Could it return null for a path in another format, with a test for one? If that format can't reach this code, a test or a short explanation would settle it too.
 
 **Nit**
 > **nit** `WidgetUtil.java:15`: `tmp` is a hard name to read later. Something like `activeWidgets` would say what it holds. Not a blocker.

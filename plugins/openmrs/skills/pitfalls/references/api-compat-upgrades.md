@@ -5,7 +5,7 @@ Starred categories (★) recur across many years or many reviews. Read them firs
 ## F1 ★ Breaking public signatures or removing members
 A public method is changed, removed or retyped, so compiled modules fail with `NoSuchMethodError` or stop compiling.
 - **While writing:** Overload and deprecate (`@since`, `@deprecated`); do not change signatures outside a major release. Search the openmrs GitHub org for callers first.
-- **When reviewing:** Changed parameter or return types on a public API; removed methods; refactors of services modules extend (the scheduler, `Context`).
+- **When reviewing:** Changed parameter or return types on a public API; removed methods; refactors of services modules extend (the scheduler, `Context`). Every new `public` or `public static` member in core or a shared module is permanent API once released: ask whether it belongs in that class (a general helper on a domain class belongs in the module's util class) and whether it could be private or package-private. Settle this before approval, not as a nit.
 - **Seen in:** TRUNK-5386, TRUNK-2733, TRUNK-3496, TRUNK-5200
 - **Module twist:** A module's "API" includes classes others extend, such as htmlformentry's `FormEntryContext`, `FormEntrySession`, widgets and the test-helper jar (HTML-736). Process (tickets, Talk, backports, releases): see the `contributing` skill.
 
