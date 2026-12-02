@@ -1,6 +1,7 @@
 ---
 name: review-pr
 description: Use when asked to review, look at or re-review someone else's pull request in an OpenMRS, PIH or Bahmni repo (openmrs-core, an OpenMRS or Bahmni module, an @openmrs/esm-* or @pih/esm-* app, PIH config), for example "take a look at PR 123", "review owner/repo#45", a PR link, or a PR together with a ticket key such as UHM, HAI, TRUNK, O3 or BAH; and when the developer has pushed changes after an earlier review. Invoked as /openmrs:review-pr <PR ref> [ticket].
+effort: high
 ---
 
 # Reviewing a colleague's PR against its ticket
