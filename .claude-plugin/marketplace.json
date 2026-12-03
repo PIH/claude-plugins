@@ -16,6 +16,11 @@
       "name": "openmrs",
       "source": "./plugins/openmrs",
       "description": "Rules for working in OpenMRS core and the shared core modules: keep shared code generic and FHIR-based, avoid breaking changes, follow the OpenMRS and Bahmni contribution process, backport and release the way PIH needs, check code and PR reviews against known OpenMRS mistakes, and review a colleague's PR against its ticket."
+    },
+    {
+      "name": "work-review",
+      "source": "./plugins/work-review",
+      "description": "Build a review of your own work over a year, quarter or month as a Claude Doc: an executive summary of the areas you worked on with an estimated share of time and drill-down links, from Jira, Confluence, GitHub, OpenMRS Talk and (when approved) calendar meetings. Fair to every role: it weights by kind of work, not by tool."
     }
   ]
 }
