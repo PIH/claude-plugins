@@ -1,9 +1,9 @@
 ---
-name: claude-backup
+name: config-backup
 description: Set up, check, run or restore an automatic backup of your own Claude Code setup (memory, skills, settings, MCP server list, CLAUDE.md) to a private GitHub repo, with secrets redacted. Use when someone wants to back up their Claude data or config, keep their memory and skills safe, move Claude to a new computer, restore after a reinstall, or asks whether their backup is working.
 ---
 
-# Claude backup
+# Claude config backup
 
 Back up the parts of Claude Code's setup that can't be recreated to a **private** GitHub repo, automatically. Credentials, transcripts and plugins are left out on purpose.
 

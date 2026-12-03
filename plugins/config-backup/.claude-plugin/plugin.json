@@ -1,5 +1,5 @@
 {
-  "name": "claude-backup",
+  "name": "config-backup",
   "version": "0.1.0",
   "description": "Automatically back up your Claude Code memory, skills, settings and MCP server list to a private GitHub repo, with secrets redacted, and restore them on a new computer.",
   "author": {

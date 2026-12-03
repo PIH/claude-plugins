@@ -1,4 +1,4 @@
-# claude-backup
+# config-backup
 
 A Claude Code plugin that backs up the parts of your Claude setup you can't easily recreate to a **private** GitHub repo, automatically. It covers your memory, your own skills, settings and MCP server list. It can also restore them on a new computer.
 
@@ -7,7 +7,7 @@ New to Claude Code or PIH plugins? Start with the [main README](../../README.md)
 ## Install
 
 ```
-/plugin install claude-backup --marketplace PIH/claude-plugins
+/plugin install config-backup --marketplace PIH/claude-plugins
 ```
 
 Then ask: *"Set up a backup of my Claude data to GitHub."*
@@ -32,4 +32,4 @@ Memory notes get pushed to GitHub, so don't keep patient or employee data in the
 
 ## Development
 
-`skills/claude-backup/scripts/`: `sync.sh` (the backup, copied into each person's repo), `redact.py` (strips MCP secrets), and `test_backup.py` (unit tests plus an end-to-end run against a fake home folder, run in CI).
+`skills/config-backup/scripts/`: `sync.sh` (the backup, copied into each person's repo), `redact.py` (strips MCP secrets), and `test_backup.py` (unit tests plus an end-to-end run against a fake home folder, run in CI).
