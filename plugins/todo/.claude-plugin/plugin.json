@@ -1,0 +1,11 @@
+{
+  "name": "todo",
+  "version": "0.1.0",
+  "description": "Keep your to-do list as a private Claude Doc, with groups, checkboxes and links, and an optional Markdown backup in a private GitHub repo so it stays readable without Claude.",
+  "author": {
+    "name": "Partners In Health"
+  },
+  "license": "MPL-2.0",
+  "repository": "https://github.com/PIH/claude-plugins",
+  "keywords": ["todo", "to-do", "tasks", "checklist", "claude-docs", "pih"]
+}
