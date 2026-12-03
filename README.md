@@ -26,6 +26,7 @@ Each plugin has its own page with setup steps, examples and tips.
 |---|---|
 | [`ocl`](plugins/ocl/README.md) | Search and maintain the PIH concept dictionary in Open Concept Lab (OCL): find concepts, see which sets they're in, pull concepts from CIEL, and add or edit PIH concepts and mappings. |
 | [`openmrs`](plugins/openmrs/README.md) | Rules for working in OpenMRS core and the shared core modules: keep shared code generic and FHIR-based, avoid breaking changes, and follow the OpenMRS and Bahmni process for tickets, Talk, reviews, backports and releases. Also checks code against a catalog of known OpenMRS mistakes, and reviews a colleague's PR against its ticket, drafting the review for you to approve. |
+| [`work-review`](plugins/work-review/README.md) | Builds a review of your own work over a year or quarter as a Claude Doc: the areas you worked on, an estimated share of time for each, and links to the evidence in Jira, Confluence, GitHub and Talk. Fair to every role, because it weights by kind of work, not by tool. |
 
 ---
 

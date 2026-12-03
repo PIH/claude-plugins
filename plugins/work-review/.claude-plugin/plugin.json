@@ -1,0 +1,20 @@
+{
+  "name": "work-review",
+  "version": "0.1.0",
+  "description": "Build a review of your own work over a year, quarter or month as a Claude Doc: an executive summary of the areas you worked on with an estimated share of time and drill-down links, from Jira, Confluence, GitHub, OpenMRS Talk and (when approved) calendar meetings. Fair to every role: it weights by kind of work, not by tool.",
+  "author": {
+    "name": "Partners In Health"
+  },
+  "license": "MPL-2.0",
+  "repository": "https://github.com/PIH/claude-plugins",
+  "keywords": [
+    "work-review",
+    "year-in-review",
+    "self-review",
+    "time-tracking",
+    "jira",
+    "confluence",
+    "github",
+    "pih"
+  ]
+}
