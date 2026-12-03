@@ -16,6 +16,11 @@
       "name": "openmrs",
       "source": "./plugins/openmrs",
       "description": "Rules for working in OpenMRS core and the shared core modules: keep shared code generic and FHIR-based, avoid breaking changes, follow the OpenMRS and Bahmni contribution process, backport and release the way PIH needs, check code and PR reviews against known OpenMRS mistakes, and review a colleague's PR against its ticket."
+    },
+    {
+      "name": "claude-backup",
+      "source": "./plugins/claude-backup",
+      "description": "Automatically back up your Claude Code memory, skills, settings and MCP server list to a private GitHub repo, with secrets redacted, and restore them on a new computer."
     }
   ]
 }
