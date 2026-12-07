@@ -283,7 +283,8 @@ def pom_chain(src, pom_path, repo, max_depth=6):
             gh = pom_requirements(nxt or "")[2] or src.guess_repo(a)
         text = nxt
     if len(levels) > 1 and levels[0]["version"] is None:
-        levels[0]["version"] = (pom_parent(open(pom_path, encoding="utf-8").read()) or (None, None, None))[2]
+        with open(pom_path, encoding="utf-8") as f:
+            levels[0]["version"] = (pom_parent(f.read()) or (None, None, None))[2]
     return levels
 
 
@@ -487,6 +488,105 @@ def requirement_problems(versions, configs, core=None):
                 out.append(dict(prop=prop, version=version, needs=need, spec=spec, have=have,
                                 kind="too old" if ok is False else "unknown"))
     return out
+
+
+def short_module(package):
+    return package.replace("org.openmrs.module.", "")
+
+
+def reconcile(src, rows, core, rounds=8):
+    """Make the proposed versions fit together, in place.
+
+    Recommendations are made one module at a time. Here, each module whose proposed version differs from
+    its current one is checked against config.xml (require_version and require_modules) within the whole
+    proposed set. A requirement that is newly unmet is fixed by a companion upgrade when the required
+    module's best release meets it; otherwise the module steps back to the newest release between its
+    current and proposed versions whose requirements are met, or holds at its current version. Repeats
+    until nothing changes, since a step back can unsettle modules that needed the newer version.
+    Returns the changes made, as text.
+    """
+    mods = sorted((d for d in rows if d["kind"] == "omod"), key=lambda d: d["id"])
+    cfg = lambda d, v: src.module_config(*d["artifact"].split(":"), v) if v else None
+    by_pkg = {}
+    for d in mods:
+        c = cfg(d, d["current"]) or cfg(d, d["proposed"])
+        by_pkg[(c or {}).get("package") or f"org.openmrs.module.{d['id']}"] = d
+
+    def unmet(d, v):
+        """{(needed, kind): spec} for d at version v against the proposed set; kind core, missing or too old."""
+        c = cfg(d, v) or {}
+        out = {}
+        if c.get("require_version") and version_matches(core, c["require_version"]) is False:
+            out[(CORE_PACKAGE, "core")] = c["require_version"]
+        for need, spec in c.get("requires", {}).items():
+            y = by_pkg.get(need)
+            if y is None:
+                out[(need, "missing")] = spec
+            elif version_matches(y["proposed"], spec) is False:
+                out[(need, "too old")] = spec
+        return out
+
+    def runs_on_core(d, v):
+        pom_core = src.requirements(*d["artifact"].split(":"), v)[0]
+        spec = src.config_core(*d["artifact"].split(":"), v)
+        return core_ok(pom_core, core) is not False and (not spec or version_matches(core, spec) is not False)
+
+    def describe(d, v, probs):
+        parts = []
+        for (need, kind), spec in probs.items():
+            if kind == "core":
+                parts.append(f"{d['id']} {v} requires core {spec}")
+            elif kind == "missing":
+                parts.append(f"{d['id']} {v} needs {short_module(need)} {spec or ''}".rstrip() + ", which the distribution lacks")
+            else:
+                parts.append(f"{d['id']} {v} needs {short_module(need)} {spec}, and no release of it on this core meets that")
+        return "; ".join(parts)
+
+    ruled_out = {d["id"]: set() for d in mods}  # versions found not to fit, never proposed again
+    changes = []
+    for _ in range(rounds):
+        changed = False
+        for d in mods:
+            if d["proposed"] == d["current"]:
+                continue
+            already = unmet(d, d["current"])
+            probs = {k: v for k, v in unmet(d, d["proposed"]).items() if k not in already}
+            if not probs:
+                continue
+            blocking = {}
+            for (need, kind), spec in probs.items():
+                y = by_pkg.get(need)
+                best = y and y["best_release"]
+                if kind == "too old" and best and version_matches(best, spec) and best != y["proposed"] \
+                        and best not in ruled_out[y["id"]]:
+                    note = f"needed by {d['id']} {d['proposed']}"
+                    y["proposed"], y["action"] = best, f"UPGRADE to {best} ({note})"
+                    y["reasons"] = y["reasons"] + [note]
+                    changes.append(f"{y['id']} -> {best}, {note}")
+                    changed = True
+                else:
+                    blocking[(need, kind)] = spec
+            if not blocking:
+                continue
+            old, why = d["proposed"], describe(d, d["proposed"], blocking)
+            ruled_out[d["id"]].add(old)
+            alt = None
+            for v in reversed([r for r in d["releases"] if vkey(d["current"]) < vkey(r) < vkey(old)
+                               and r not in ruled_out[d["id"]]][-8:]):
+                if runs_on_core(d, v) and not {k: s for k, s in unmet(d, v).items() if k not in already}:
+                    alt = v
+                    break
+            was = d["action"]
+            if alt:
+                d["proposed"], d["action"] = alt, f"UPGRADE to {alt}, NOT {old}"
+            else:
+                d["proposed"], d["action"] = d["current"], f"HOLD at {d['current']}"
+            d["reasons"] = d["reasons"] + [why, f"was: {was}"]
+            changes.append(f"{d['id']} {old} -> {d['proposed']}: {why}")
+            changed = True
+        if not changed:
+            break
+    return changes
 
 
 def check_requirements(src, rows, core=None):
@@ -753,7 +853,7 @@ def check_dependency(src, e, target, repo, others, today, settle_days):
              declared=e["declared"], artifact=f"{g}:{a}", current=cur, best_release=None, needs_core=None,
              needs_core_config=None, java=None, repo=None, snapshot=None, snapshot_branch=None, snapshot_core=None,
              since_release=None, commits=[], build=None, advisory_failures=[], in_use_since=None, others=[],
-             problem=None)
+             problem=None, releases=releases)
     if not releases and not snaps:
         d["problem"] = "not found in the Maven repository"
         d["action"], d["reasons"], d["proposed"] = "CHECK BY HAND", [d["problem"]], cur
@@ -893,6 +993,8 @@ def text_report(info, rows, today, reqs=None):
     if undeclared:
         out += ["", "Not declared as a pom dependency (Maven vulnerability checks and the versions plugin won't see "
                     "them): " + ", ".join(undeclared)]
+    if info.get("reconciled"):
+        out += ["", "## Adjusted so the recommended versions fit together"] + [f"  {c}" for c in info["reconciled"]]
     if reqs:
         out += requirement_lines(reqs)
     for d in rows:
@@ -943,7 +1045,9 @@ def main():
     war = next((e for e in entries if e["kind"] == "war"), None)
     if not war:
         ap.error("war.openmrs is missing or unresolved")
-    core_releases, _ = src.versions(*CORE)
+    core_releases, core_snaps = src.versions(*CORE)
+    if a.core and a.core not in core_releases + core_snaps:
+        ap.error(f"--core {a.core}: no such openmrs-core version in {a.maven_repo}")
     target = core_target(war["version"], core_releases, a.core)
     today = datetime.date.today()
 
@@ -966,7 +1070,10 @@ def main():
                           newer_lines=newer_core_lines(core_releases, war["version"])),
                 others=[dict(name=o["name"], ci=o["ci"], published=o["published"]) for o in others],
                 unresolved=unresolved)
+    info["reconciled"] = reconcile(src, rows, target)
     reqs = check_requirements(src, rows, target)
+    for d in rows:
+        d.pop("releases", None)
     if a.json:
         print(json.dumps(dict(date=today.isoformat(), **info, dependencies=rows, requirements=reqs), indent=2))
     else:

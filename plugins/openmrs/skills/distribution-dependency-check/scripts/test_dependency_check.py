@@ -573,6 +573,99 @@ class RequirementTests(unittest.TestCase):
         self.assertEqual(dr.recommend(dict(base, commits=[("2026-12-06", "a", "x")]), TODAY, 14)[2], "2.3.0")
 
 
+class ReconcileSrc:
+    """Modules by (artifact, version): config.xml text and the pom's core (default 2.7.0)."""
+
+    def __init__(self, configs, pom_core=None):
+        self.configs, self.pom_core = configs, pom_core or {}
+
+    def module_config(self, g, a, v):
+        text = self.configs.get((a, v))
+        return dr.parse_module_config(text) if text else None
+
+    def requirements(self, g, a, v):
+        return self.pom_core.get((a, v), "2.7.0"), "8", None, None
+
+    def config_core(self, g, a, v):
+        return (self.module_config(g, a, v) or {}).get("require_version")
+
+
+def mod(id_, current, proposed, best=None, releases=(), action=None):
+    return dict(id=id_, kind="omod", artifact=f"org.openmrs.module:{id_}-omod", current=current, proposed=proposed,
+                best_release=best or proposed, releases=list(releases), reasons=[],
+                action=action or (f"UPGRADE to {proposed}" if proposed != current else "UP TO DATE"))
+
+
+def needs(**reqs):
+    return {f"org.openmrs.module.{k}": v for k, v in reqs.items()}
+
+
+class ReconcileTests(unittest.TestCase):
+    def test_compatible_set_is_left_alone(self):
+        src = ReconcileSrc({("x-omod", "2.0"): config_xml("x", needs(y="1.0")), ("y-omod", "1.0"): config_xml("y", {})})
+        rows = [mod("x", "1.0", "2.0"), mod("y", "1.0", "1.0")]
+        self.assertEqual(dr.reconcile(src, rows, "2.8.10"), [])
+        self.assertEqual(rows[0]["action"], "UPGRADE to 2.0")
+
+    def test_companion_upgrade_when_the_best_release_meets_it(self):
+        src = ReconcileSrc({("x-omod", "2.0"): config_xml("x", needs(y="1.5")), ("y-omod", "1.0"): config_xml("y", {}),
+                            ("y-omod", "1.5"): config_xml("y", {})})
+        rows = [mod("x", "1.0", "2.0"), mod("y", "1.0", "1.0", best="1.5", action="KEEP 1.0")]
+        changes = dr.reconcile(src, rows, "2.8.10")
+        self.assertEqual((rows[1]["proposed"], rows[1]["action"]), ("1.5", "UPGRADE to 1.5 (needed by x 2.0)"))
+        self.assertEqual(rows[0]["proposed"], "2.0")
+        self.assertEqual(changes, ["y -> 1.5, needed by x 2.0"])
+
+    def test_steps_back_to_the_newest_release_that_fits(self):
+        src = ReconcileSrc({("x-omod", "4.0"): config_xml("x", needs(y="2.17")),
+                            ("x-omod", "3.9"): config_xml("x", needs(y="2.17")),
+                            ("x-omod", "3.6"): config_xml("x", needs(y="2.10")),
+                            ("y-omod", "2.16"): config_xml("y", {})},
+                           pom_core={("x-omod", "3.8"): "2.9.0"})
+        rows = [mod("x", "3.4", "4.0", releases=["3.4", "3.6", "3.8", "3.9", "4.0"]), mod("y", "2.16", "2.16")]
+        changes = dr.reconcile(src, rows, "2.8.10")
+        self.assertEqual((rows[0]["proposed"], rows[0]["action"]), ("3.6", "UPGRADE to 3.6, NOT 4.0"))
+        self.assertIn("x 4.0 needs y 2.17, and no release of it on this core meets that", rows[0]["reasons"])
+        self.assertIn("was: UPGRADE to 4.0", rows[0]["reasons"])
+        self.assertEqual(len(changes), 1)
+
+    def test_holds_when_nothing_fits_including_a_missing_module(self):
+        src = ReconcileSrc({("x-omod", "4.0"): config_xml("x", needs(reporting="1.25")),
+                            ("x-omod", "3.4"): config_xml("x", {})})
+        rows = [mod("x", "3.4", "4.0", releases=["3.4", "4.0"])]
+        dr.reconcile(src, rows, "2.8.10")
+        self.assertEqual((rows[0]["proposed"], rows[0]["action"]), ("3.4", "HOLD at 3.4"))
+        self.assertIn("x 4.0 needs reporting 1.25, which the distribution lacks", rows[0]["reasons"])
+
+    def test_a_problem_that_already_exists_does_not_hold_the_upgrade(self):
+        src = ReconcileSrc({("x-omod", "4.0"): config_xml("x", needs(reporting="1.0")),
+                            ("x-omod", "3.4"): config_xml("x", needs(reporting="1.0"))})
+        rows = [mod("x", "3.4", "4.0", releases=["3.4", "4.0"])]
+        self.assertEqual(dr.reconcile(src, rows, "2.8.10"), [])
+        self.assertEqual(rows[0]["proposed"], "4.0")
+
+    def test_core_required_by_config_xml_holds_the_upgrade(self):
+        src = ReconcileSrc({("x-omod", "4.0"): config_xml("x", {}, core="2.9.0"), ("x-omod", "3.4"): config_xml("x", {})})
+        rows = [mod("x", "3.4", "4.0", releases=["3.4", "4.0"])]
+        dr.reconcile(src, rows, "2.8.10")
+        self.assertEqual(rows[0]["action"], "HOLD at 3.4")
+        self.assertIn("x 4.0 requires core 2.9.0", rows[0]["reasons"])
+
+    def test_holding_one_module_cascades_to_modules_that_needed_it(self):
+        src = ReconcileSrc({("x-omod", "4.0"): config_xml("x", needs(reporting="1.0")), ("x-omod", "3.4"): config_xml("x", {}),
+                            ("z-omod", "2.0"): config_xml("z", needs(x="4.0")), ("z-omod", "1.0"): config_xml("z", {})})
+        rows = [mod("x", "3.4", "4.0", releases=["3.4", "4.0"]), mod("z", "1.0", "2.0", releases=["1.0", "2.0"])]
+        changes = dr.reconcile(src, rows, "2.8.10")
+        self.assertEqual([d["proposed"] for d in rows], ["3.4", "1.0"])
+        self.assertEqual(len(changes), 2)
+
+    def test_report_lists_the_adjustments(self):
+        info = dict(distro_file="d", defined_in=["pom.xml"], others=[], unresolved=[], reconciled=["x 4.0 -> 3.6: why"],
+                    core=dict(current="2.8.10", line="2.8", target="2.8.10", newer_lines={}))
+        out = dr.text_report(info, [], TODAY)
+        self.assertIn("## Adjusted so the recommended versions fit together\n  x 4.0 -> 3.6: why", out)
+
+
 class RangeHandler(http.server.BaseHTTPRequestHandler):
     files = {}
 

@@ -43,6 +43,7 @@ python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with
   - since when this distribution has pinned the SNAPSHOT: from the git history of the pom that sets it, or from GitHub's history when that pom is a parent like pihcore
   - which `--compare-with` distributions contain that SNAPSHOT, when they were published, and whether their own build is green
 - **Not declared as a pom dependency:** distro entries Maven tooling can't see.
+- **Adjusted so the recommended versions fit together:** recommendations start one module at a time; then any upgrade that would break a `config.xml` requirement in the recommended set is fixed. Either the required module's best release comes along as a companion upgrade ("UPGRADE to X (needed by …)"), or the module steps back to the newest release that fits ("UPGRADE to X, NOT Y") or stays where it is ("HOLD at X"), with the reason. A problem the current version already has never holds an upgrade back.
 - **Module requirements:** each omod's `require_version` (core) and `require_modules`, from the `config.xml` in its published jar. Both are checked twice: against the versions pinned now, and against the versions after the recommendations. A snapshot to be released and moved to stands in for its release. Problems are:
   - **requires core:** the module's `config.xml` doesn't allow the target core
   - **too old:** a required module is pinned below the version asked for
@@ -62,6 +63,8 @@ python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with
 | RELEASE S, THEN MOVE TO IT | We don't run S; it's settled and green, and another distribution with a green build has run it ≥ settle days | Recommend the release, then upgrade to it |
 | REVIEW S: settled, but no distribution of ours runs it | Nothing proves S in use | Read the commits. Recommend a release when they matter to us, and say it's untested by us |
 | WAIT on S | S changed recently or its build fails | Upgrade to the best release meanwhile if the row says so; re-check later |
+| UPGRADE to X (needed by M V) | A companion upgrade another recommended upgrade requires | Upgrade both in the same change |
+| UPGRADE to X, NOT Y / HOLD at X | Y would break a module requirement no release on this core fixes | Take X; say what Y needs. Y waits for that release or a core move |
 | CHECK … BY HAND | Missing tag, repo or artifact | Look it up yourself |
 
 **Before recommending any release, check the evidence:**
@@ -114,13 +117,15 @@ Whenever you state a plan, including when you are blocked and waiting on the use
 
 ### Module requirements
 
+The script has already adjusted the recommendations so the set fits together. What's left in "After the recommendations" is either already true today or can't be compared:
+
 | Report says | What to do |
 |---|---|
-| A problem under "After the recommendations" only, "its best release X meets it" | The upgrade needs a companion upgrade: move the required module to X in the same change |
-| A problem under "After the recommendations" only, "no release … meets it" | Hold that upgrade: keep the current version or choose an older release whose requirements are met, and say why |
-| too old, in both lists | Already broken or tolerated today. Bump the required module, and check the startup log for the module refusing to start |
-| missing | Add the required module, unless the module is only meant to run alongside it in another distribution. Ask if unsure |
+| too old / requires core, in both lists | Already broken or tolerated today. Bump the required module if a release fixes it, and check the startup log for the module refusing to start |
+| missing, in both lists | The module runs without it today, or fails at startup. Check the log; add the required module (distro entry and pom dependency) if needed |
 | can't compare | Not blocking when the distribution already starts with it. Mention it as a fix for that module's maintainers |
+
+Don't overrule a HOLD or "NOT Y" without fixing what it names: OpenMRS won't start a module whose `config.xml` requirements aren't met.
 
 A clean requirements check doesn't replace the startup test: modules also fail on things `require_modules` doesn't declare.
 
