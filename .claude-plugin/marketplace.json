@@ -15,7 +15,7 @@
     {
       "name": "openmrs",
       "source": "./plugins/openmrs",
-      "description": "Rules for working in OpenMRS core and the shared core modules: keep shared code generic and FHIR-based, avoid breaking changes, follow the OpenMRS and Bahmni contribution process, backport and release the way PIH needs, check code and PR reviews against known OpenMRS mistakes, keep a distribution's or module's dependencies up to date and find SNAPSHOT dependencies that are ready or overdue for release, and review a colleague's PR against its ticket."
+      "description": "Rules for working in OpenMRS core and the shared core modules: keep shared code generic and FHIR-based, avoid breaking changes, follow the OpenMRS and Bahmni contribution process, backport and release the way PIH needs, check code and PR reviews against known OpenMRS mistakes, keep a distribution's dependencies up to date on its core line and recommend which SNAPSHOT dependencies to release and adopt, and review a colleague's PR against its ticket."
     }
   ]
 }

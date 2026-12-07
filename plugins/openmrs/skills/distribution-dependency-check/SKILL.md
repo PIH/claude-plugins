@@ -1,0 +1,118 @@
+---
+name: distribution-dependency-check
+description: Use when checking or updating the dependency versions of an OpenMRS distribution or module (an openmrs-distro.properties distro, a PIH xxx-emr, pihemr, pihcore, rwandaemr, the reference application, or any omod). This covers bringing modules and OWAs up to date on the current core, moving to a newer openmrs-core release or SNAPSHOT, testing such a change (building the image, restoring a seed, backup or dump, running e2e or smoke tests), and deciding which SNAPSHOT dependencies, pinned or not, should be released and then adopted.
+---
+
+# Distribution dependency check
+
+## Overview
+
+For one distribution, look at **every dependency's newest compatible release and newest compatible SNAPSHOT**, and decide for each: upgrade to the release, release the snapshot (then pin or move to it), wait, or leave it. A script gathers the facts. This skill covers the judgement calls, the change, and the testing.
+
+**Every check ends with release recommendations**, even a routine refresh or a core upgrade where the user asked only for upgrades: which SNAPSHOTs (ours or ones we could adopt) should be released, which should wait, and why. Snapshots that work tend to be forgotten rather than released, so an update is the moment to list them. Say this in your plan too.
+
+**Core stays on its current maintenance line** (e.g. 2.8.x): the newest release on that line, or the line's SNAPSHOT when the distribution already pins it or the user asks for it. Moving to a newer line (2.8.x → 2.9.x, a new semver minor) is a separate decision: do it only when the user asks. The report lists newer lines so you can mention them.
+
+## The report
+
+```
+python3 -I <skill dir>/scripts/dependency_check.py <distro> [--compare-with <dir>[,<dir>...]]
+        [--core X] [--settle-days 14] [--json]
+```
+
+- **Before running:**
+  - Pull the distribution and every repo passed to `--compare-with`: local clones of our other distributions (for PIH: pihcore, rwandaemr, pihmalawi-emr, and so on).
+  - The script needs `gh` logged in, and takes under a minute.
+  - Use absolute paths in `--compare-with`: `~` after a comma is not expanded.
+- **`--core`** checks the modules against another core: a new line, only when the user asks for it.
+- **Table:** one row per dependency, core included. Each row shows:
+  - the current version and the best release (the newest that declares core ≤ target)
+  - the latest SNAPSHOT that runs on the target core, and its branch (master, main or N.x)
+  - the unreleased commits on that SNAPSHOT (release, CI and bot commits filtered out), and how long since the last one
+  - the recommendation
+- **Details per dependency that has unreleased work:**
+  - the commits, and the build result on the branch head
+  - advisory checks that fail (OWASP, Dependabot, Sonar), listed beside the build but not counted against it
+  - since when this distribution has pinned the SNAPSHOT (from its git history)
+  - which `--compare-with` distributions pin that SNAPSHOT, since when, and whether their own build is green
+- **`--json`** prints the same data as one document.
+
+## Recommendations
+
+| Report says | Meaning | What to do |
+|---|---|---|
+| UP TO DATE | On the best release; the SNAPSHOT adds nothing | Nothing |
+| UPGRADE to X | A newer compatible release exists | Upgrade (see Choosing a version) |
+| PIN X | We pin a SNAPSHOT identical to release X | Pin X |
+| RELEASE S, THEN PIN THE RELEASE | We run S; it's settled, green, and has been here ≥ settle days | Recommend the release, then pin it |
+| KEEP S; WAIT TO RELEASE | We run S, but it changed recently, its build fails, or it arrived recently | Keep it; re-check later |
+| RELEASE S, THEN MOVE TO IT | We don't run S; it's settled and green, and another distribution with a green build has run it ≥ settle days | Recommend the release, then upgrade to it |
+| REVIEW S: settled, but no distribution of ours runs it | Nothing proves S in use | Read the commits. Recommend a release when they matter to us, and say it's untested by us |
+| WAIT on S | S changed recently or its build fails | Upgrade to the best release meanwhile if the row says so; re-check later |
+| CHECK … BY HAND | Missing tag, repo or artifact | Look it up yourself |
+
+**Before recommending any release, check the evidence:**
+- **Tested:** a consuming distribution's acceptance tests (its e2e or smoke workflow) passed on a build made after the snapshot's last commit. Without that, "settled" only means nobody changed it.
+- **Companion fixes:** a SNAPSHOT commit that cites a core ticket the distribution is moving to (e.g. TRUNK-NNNN in a legacyui commit) means the core upgrade needs that module released. Raise its priority.
+- **Major versions in progress** (2.0.0-SNAPSHOT, a platform or Java bump) or a large change set: add a short review of the changes and of the consumers they affect.
+- **Who releases:** say who can release each module: PIH for PIH repos, the OpenMRS community, or Bahmni (only Bahmni can release its modules).
+
+## Updating the distribution
+
+Whenever you state a plan, including when you are blocked and waiting on the user, it has these five parts, in order:
+1. **Core:** the target, and that it stays on its current line.
+2. **Versions:** each module's newest release that runs on that core, with major upgrades checked against the repo.
+3. **Tests:** the repo's acceptance tests, run as its CI does, on the upgrade path and a fresh install. These are required before anything is pushed.
+4. **Release recommendations:** which SNAPSHOTs should be released and which should wait. You recommend these; you never cut a release.
+5. **Push:** a feature branch only, after the tests pass, and only if the user asked for it.
+
+1. **Target core:** the distribution's current line, unless the user asked for another. PIH examples: the pihemr family (pihemr, zl, ces, lesotho, pihsl, pihliberia) inherits from pihcore's `pom.xml`, while pihmalawi-emr and rwandaemr pin their own. For a module, use the oldest core it must keep supporting.
+2. **Pick versions** using the table below. Check each release's Java against the repo's compiler target and the Java in the core image.
+3. **Major upgrades** (the first number changes):
+   - Read the changes between the release tags: `git log --no-merges <old>..<new>`, or `gh api repos/<o>/<r>/compare/<old>...<new>`.
+   - Grep the repo for every class, endpoint, page, global property or config key that was removed or renamed. Look for `BREAKING`, `Remove`, `Upgrade to Platform`.
+4. **Core changes:**
+   - Run `git log --no-merges <current>..origin/<N.N.x>` in openmrs-core.
+   - Flag privilege tightening, password and auth changes, obs value validation, voiding semantics, and changes to the Docker image or its startup script. Match each against what the repo relies on.
+5. **Build** with the profile the repo's CI uses. For a distribution, check the generated Dockerfile's `ARG BASE_IMAGE_VERSION`, the `war.openmrs` in the generated `openmrs-distro.properties`, and the bundled omods.
+6. **Run the repo's acceptance tests the way its CI workflow does** (e2e, smoke tests).
+   - This step is required. Nothing is pushed until it passes, or until the user has seen the failures and decided.
+   - Use an image built from the branch, under a **local-only image name**, on a **new instance name**.
+   - Test both start-up paths:
+     - **Upgrade path:** an instance restored from the seed or dump that CI uses, then started on the new image.
+     - **Fresh install:** a brand-new instance with an empty database. This is a separate check, not an alternative to the upgrade path.
+   - Before restoring any backup, seed or dump, confirm it holds no patient or employee data. If you can't tell, ask: processing patient or employee data in cloud-based AI is against PIH policy. If the user offers production data, suggest a seed without patient data, and still run the fresh install.
+7. **Report back** with:
+   - a version-change table
+   - the evidence for each major upgrade
+   - the test results, including any startup errors, each classed as new or pre-existing
+   - the release recommendations from the report, with the evidence above, even when nothing changed in the repo.
+
+### Choosing a version
+
+| Situation | Action |
+|---|---|
+| Newer release; needs core ≤ target and Java ≤ the repo's | Upgrade |
+| The newest release needs a newer core | Take the report's best release, never the newest |
+| Another distribution pins X-SNAPSHOT and release Y exists | Pin Y; recommend X's release if the report says so |
+| Only a SNAPSHOT has a fix this distribution needs | Pin the SNAPSHOT, and recommend its release as blocking |
+| Core itself | The newest release on the current line, or that line's SNAPSHOT when asked. A new line only when asked |
+| A test-only dependency (e.g. testutils) | Match the other distributions |
+
+Checking that modules are compatible with each other (each omod's `require_modules`) is not covered yet. If a module upgrade raises another module's minimum version, a startup error will show it: read the error and bump that module.
+
+## Boundaries
+
+- Recommend releases; never cut one. This follows the `contributing` skill: releases, pushes, PRs and posts are public steps that the user approves or runs.
+- Make version changes on a feature branch, only in the repo being updated. Push that branch, never the default branch, and only after the acceptance tests. A user's request to push covers that feature branch only.
+
+## Common mistakes
+
+- Taking the newest release without checking its required core.
+- Moving core to a new line (2.8.x → 2.9.x) because the report lists one, without being asked.
+- Trusting another distribution's pins. Its SNAPSHOT may be identical to the last release.
+- Counting release-plugin, CI, SECURITY.md or bot version-update commits as unreleased work.
+- Letting an OWASP or Dependabot failure block a release. Report it beside the recommendation.
+- Calling a snapshot release-ready just because it is old, without evidence that it was tested after its last change.
+- Testing only the seeded upgrade path and not a brand-new install, or the reverse.
+- Reusing someone's local instance, or building over a published image tag.
