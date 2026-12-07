@@ -1,5 +1,9 @@
 import base64
 import datetime
+import http.server
+import io
+import threading
+import zipfile
 import os
 import subprocess
 import sys
@@ -149,7 +153,9 @@ class RepoScanTests(unittest.TestCase):
                     "</dependency></dependencies></project>")
         with open(os.path.join(root, "distro", "pom.xml"), "w") as f:
             f.write("<project><properties><icVersion>2.1.0</icVersion><idgenVersion>1.0</idgenVersion>"
-                    "</properties></project>")
+                    "</properties><dependencies><dependency><groupId>org.openmrs.module</groupId>"
+                    "<artifactId>idgen-api</artifactId><version>${idgenVersion}</version></dependency>"
+                    "</dependencies></project>")
         with open(os.path.join(root, "api", "target", "pom.xml"), "w") as f:
             f.write("<project><properties><ignored>1</ignored></properties></project>")
         with open(os.path.join(root, "distro", "openmrs-distro.properties"), "w") as f:
@@ -170,13 +176,13 @@ class RepoScanTests(unittest.TestCase):
 
     def test_pinned_versions(self):
         pins = dr.pinned_versions(self.dir.name)
-        self.assertEqual(pins[("org.openmrs.api", "openmrs-api")], ("openMRSVersion", "2.8.11-SNAPSHOT"))
-        self.assertEqual(pins[("org.openmrs.module", "idgen-omod")], ("idgenVersion", "6.0.0"))
+        self.assertEqual(pins[dr.module_key(*dr.CORE)], ("openMRSVersion", "2.8.11-SNAPSHOT"))
+        self.assertEqual(pins[("org.openmrs.module", "idgen")], ("idgenVersion", "6.0.0"))
 
     def test_find_artifacts_maps_properties_to_coordinates(self):
         found = dr.find_artifacts(self.dir.name)
         self.assertEqual(found["openMRSVersion"], ("org.openmrs.api", "openmrs-api"))
-        self.assertEqual(found["idgenVersion"], ("org.openmrs.module", "idgen-omod"))
+        self.assertEqual(found["idgenVersion"], ("org.openmrs.module", "idgen-omod"))  # distro file beats idgen-api
         self.assertEqual(found["eventVersion"], ("org.openmrs", "event-omod"))
         self.assertEqual(found["icVersion"], ("org.pih.openmrs", "pwa-ic3"))
         self.assertEqual(found["testutilsVersion"], ("org.openmrs.contrib", "testutils"))
@@ -252,7 +258,7 @@ class CheckDependencyTests(unittest.TestCase):
     def test_snapshot_on_maintenance_branch_others_run_it(self):
         src = module_sources([commit("2026-09-01", "a", "LUI-214: safeguard"), commit("2026-11-01", "b", "LUI-222")])
         others = [dict(name="PIH/pihcore", path="/nonexistent", ci="success",
-                       pins={("org.openmrs.module", "x-omod"): ("xVersion", "2.3.0-SNAPSHOT")})]
+                       pins={("org.openmrs.module", "x"): ("xVersion", "2.3.0-SNAPSHOT")})]
         d = self.check(src, "2.1.0", others)
         self.assertEqual((d["best_release"], d["snapshot"], d["snapshot_branch"], d["since_release"]),
                          ("2.2.0", "2.3.0-SNAPSHOT", "2.x", "2.2.0"))
@@ -366,6 +372,162 @@ class GitAndCiTests(unittest.TestCase):
                 git("commit", "-q", "-m", v, date=date)
             self.assertEqual(dr.in_use_since(d, "xVersion", "1.1.0-SNAPSHOT"), "2026-03-01")
             self.assertIsNone(dr.in_use_since(d, "xVersion", "9.9.9-SNAPSHOT"))
+
+
+def config_xml(id_, requires, package=None):
+    reqs = "".join(f'<require_module version="{v}">\n  {p}\n</require_module>' if v else
+                   f"<require_module>{p}</require_module>" for p, v in requires.items())
+    return (f"<module><id>{id_}</id><package>{package or 'org.openmrs.module.' + id_}</package>"
+            f"<require_modules>{reqs}</require_modules>"
+            f'<aware_of_modules><aware_of_module version="1.0">org.openmrs.module.other</aware_of_module></aware_of_modules></module>')
+
+
+def jar(**entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, text in entries.items():
+            z.writestr(name.replace("_", "."), text)
+    return buf.getvalue()
+
+
+class RequirementTests(unittest.TestCase):
+    def test_parse_module_config(self):
+        cfg = dr.parse_module_config(config_xml("coreapps", {"org.openmrs.module.appframework": "2.17.0",
+                                                             "org.openmrs.module.idgen": None}))
+        self.assertEqual(cfg, dict(id="coreapps", package="org.openmrs.module.coreapps",
+                                   requires={"org.openmrs.module.appframework": "2.17.0",
+                                             "org.openmrs.module.idgen": None}))
+        self.assertEqual(dr.parse_module_config("<module/>")["requires"], {})
+
+    def test_version_matches_like_openmrs(self):
+        m = dr.version_matches
+        self.assertTrue(m("2.20.0", "2.17.0"))
+        self.assertTrue(m("2.17.0", "2.17"))
+        self.assertFalse(m("2.16.9", "2.17.0"))
+        self.assertTrue(m("3.6.0", None))
+        self.assertTrue(m("3.0.0-SNAPSHOT", "3.0.0"))
+        self.assertTrue(m("1.10.2", "1.9 - 1.10.*"))
+        self.assertFalse(m("1.11.0", "1.9 - 1.10.*"))
+        self.assertTrue(m("2.4.1", "2.4.*"))
+        self.assertFalse(m("2.5.0", "2.4.*"))
+        self.assertTrue(m("2.0.1", "1.9.*, 2.0.0"))
+        self.assertTrue(m("1.2.3", "1.0.0-SNAPSHOT - 1.9.0"))
+        self.assertIsNone(m("3.6.0", "${webservicesRestVersion}"))
+
+    def test_omod_artifact_and_module_key(self):
+        self.assertEqual([dr.omod_artifact(a) for a in ("x-omod", "x-api", "webservices.rest-omod-common")],
+                         ["x-omod", "x-omod", "webservices.rest-omod"])
+        self.assertEqual(dr.module_key("g", "x-api"), dr.module_key("g", "x-omod"))
+
+    def test_requirement_problems(self):
+        versions = {"org.openmrs.module.coreapps": ("coreappsVersion", "4.0.0"),
+                    "org.openmrs.module.appframework": ("appframeworkVersion", "2.16.0"),
+                    "org.openmrs.module.uicommons": ("uicommonsVersion", "3.2.0")}
+        configs = {("org.openmrs.module.coreapps", "4.0.0"): dr.parse_module_config(config_xml("coreapps", {
+            "org.openmrs.module.appframework": "2.17.0", "org.openmrs.module.uicommons": "${x}",
+            "org.openmrs.module.idgen": "4.6.0"}))}
+        probs = dr.requirement_problems(versions, configs)
+        self.assertEqual([(p["needs"], p["kind"], p["have"]) for p in probs], [
+            ("org.openmrs.module.appframework", "too old", "2.16.0"),
+            ("org.openmrs.module.idgen", "missing", None),
+            ("org.openmrs.module.uicommons", "unknown", "3.2.0")])
+
+    def test_check_requirements_compares_current_and_proposed_sets(self):
+        class Src:
+            configs = {("x-omod", "1.0.0"): config_xml("x", {"org.openmrs.module.y": "2.0.0"}),
+                       ("x-omod", "2.0.0"): config_xml("x", {"org.openmrs.module.y": "3.0.0"}),
+                       ("y-omod", "2.0.0"): config_xml("y", {}),
+                       ("y-api", "2.0.0"): None}
+
+            def module_config(self, g, a, v):
+                text = self.configs.get((a, v))
+                return dr.parse_module_config(text) if text else None
+        rows = [dict(prop="xVersion", artifact="org.openmrs.module:x-omod", current="1.0.0", proposed="2.0.0",
+                     best_release="2.0.0"),
+                dict(prop="yVersion", artifact="org.openmrs.module:y-omod", current="2.0.0", proposed="2.0.0",
+                     best_release="2.0.0"),
+                dict(prop="openMRSVersion", artifact=":".join(dr.CORE), current="2.8.10", proposed="2.8.10",
+                     best_release="2.8.10"),
+                dict(prop="owaVersion", artifact="org.pih:some-owa", current="1", proposed="1", best_release="1")]
+        reqs = dr.check_requirements(Src(), rows)
+        self.assertEqual(reqs["current"], [])
+        self.assertEqual([(p["prop"], p["spec"], p["have"], p["kind"]) for p in reqs["proposed"]],
+                         [("xVersion", "3.0.0", "2.0.0", "too old")])
+        self.assertEqual(reqs["unread"], [])
+        out = "\n".join(dr.requirement_lines(reqs))
+        self.assertIn("Current versions: all met", out)
+        self.assertIn("xVersion 2.0.0 needs y 3.0.0; has 2.0.0; no release that runs on this core meets it", out)
+        rows[1]["best_release"] = "3.1.0"
+        reqs = dr.check_requirements(Src(), rows)
+        self.assertIn("its best release 3.1.0 meets it", "\n".join(dr.requirement_lines(reqs)))
+
+    def test_recommend_proposes_the_version_to_pin(self):
+        base = dict(current="2.2.0", best_release="2.3.0", snapshot="2.4.0-SNAPSHOT", since_release="2.3.0",
+                    commits=[("2026-09-01", "a", "fix")], build="success", in_use_since=None, problem=None,
+                    others=[dict(name="pihcore", since="2026-10-01", ci="success")])
+        self.assertEqual(dr.recommend(base, TODAY, 14)[2], "2.4.0-SNAPSHOT")
+        self.assertEqual(dr.recommend(dict(base, others=[]), TODAY, 14)[2], "2.3.0")
+        self.assertEqual(dr.recommend(dict(base, commits=[("2026-12-06", "a", "x")]), TODAY, 14)[2], "2.3.0")
+
+
+class RangeHandler(http.server.BaseHTTPRequestHandler):
+    files = {}
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):
+        body = self.files.get(self.path)
+        self.send_response(200 if body is not None else 404)
+        self.send_header("Content-Length", str(len(body or b"")))
+        self.end_headers()
+
+    def do_GET(self):
+        body = self.files.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        lo, hi = (int(x) for x in self.headers["Range"].split("=")[1].split("-"))
+        part = body[lo:hi + 1]
+        self.send_response(206)
+        self.send_header("Content-Length", str(len(part)))
+        self.end_headers()
+        self.wfile.write(part)
+
+
+class ModuleConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), RangeHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.repo = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_reads_config_from_a_jar_by_range(self):
+        filler = "x" * 200000
+        RangeHandler.files = {"/org/openmrs/module/a-omod/1.0.0/a-omod-1.0.0.jar": jar(
+            config_xml=config_xml("a", {"org.openmrs.module.b": "1.0"}), big_txt=filler)}
+        cfg = dr.Sources(self.repo).module_config("org.openmrs.module", "a-api", "1.0.0")
+        self.assertEqual(cfg["requires"], {"org.openmrs.module.b": "1.0"})
+
+    def test_falls_back_to_omod_packaging_and_fills_placeholders_from_the_pom(self):
+        RangeHandler.files = {"/org/openmrs/module/s-omod/0.3.0/s-omod-0.3.0.omod": jar(
+            config_xml=config_xml("s", {"org.openmrs.module.b": "${bVersion}", "org.openmrs.module.c": "${cVersion}"}))}
+        base = "/org/openmrs/module"
+        src = FakeSources(urls={
+            f"{self.repo}{base}/s-omod/0.3.0/s-omod-0.3.0.pom":
+                pom(parent=("org.openmrs.module", "s", "0.3.0")) + "<properties><bVersion>2.0</bVersion></properties>",
+            f"{self.repo}{base}/s/0.3.0/s-0.3.0.pom": "<properties><cVersion>3.0</cVersion></properties>"})
+        src.maven_repo = self.repo
+        cfg = src.module_config("org.openmrs.module", "s-omod", "0.3.0")
+        self.assertEqual(cfg["requires"], {"org.openmrs.module.b": "2.0", "org.openmrs.module.c": "3.0"})
+
+    def test_missing_jar_is_none(self):
+        RangeHandler.files = {}
+        self.assertIsNone(dr.Sources(self.repo).module_config("org.openmrs.module", "z-omod", "1.0.0"))
 
 
 if __name__ == "__main__":

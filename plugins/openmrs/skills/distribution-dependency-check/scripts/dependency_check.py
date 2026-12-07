@@ -29,17 +29,21 @@ Usage: python3 -I dependency_check.py <distro-dir> [--compare-with DIR[,DIR...]]
 import argparse
 import base64
 import datetime
+import io
 import json
 import os
 import re
 import subprocess
+import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 MAVEN_REPO = "https://openmrs.jfrog.io/artifactory/public"
 GITHUB_ORGS = ["openmrs", "PIH", "Bahmni"]
 CORE = ("org.openmrs.api", "openmrs-api")
 CORE_REPO = "openmrs/openmrs-core"
+MODULE_ARTIFACT = re.compile(r"-(api|omod|omod-common)$")
 
 # First lines of commits that are release, CI or automated maintenance, not unreleased work.
 NOISE = re.compile(
@@ -205,7 +209,7 @@ def find_artifacts(repo):
                     elif re.match(r"(omod|owa)\.", k) and not re.search(r"\.(groupId|type|namespace)$", k):
                         kind, mid = k.split(".", 1)
                         g = lines.get(f"{k}.groupId", "org.openmrs.module")
-                        found.setdefault(m.group(1), (g, f"{mid}-omod" if kind == "omod" else mid))
+                        found[m.group(1)] = (g, f"{mid}-omod" if kind == "omod" else mid)  # the distro file wins
             elif name == "pom.xml":
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
@@ -230,7 +234,12 @@ def pinned_versions(repo):
     core = core_property(props, artifacts)
     if core:
         artifacts.setdefault(core, CORE)
-    return {ga: (p, props[p]) for p, ga in artifacts.items() if props.get(p)}
+    return {module_key(*ga): (p, props[p]) for p, ga in artifacts.items() if props.get(p)}
+
+
+def module_key(g, a):
+    """Identifies a module across distributions, whichever of its artifacts (api, omod) each one names."""
+    return g, MODULE_ARTIFACT.sub("", a)
 
 
 def in_use_since(repo, prop, version):
@@ -289,22 +298,27 @@ def ci_summary(check_runs, status):
 # ---------- recommendation ----------
 
 def recommend(d, today, settle_days):
-    """(action, reasons) for one dependency, from the facts gathered in check_dependency."""
+    """(action, reasons, proposed version) for one dependency, from the facts gathered in check_dependency.
+
+    The proposed version is what the distribution would pin after following the action. A snapshot
+    proposed for release stands in for that release.
+    """
     cur, best, snap = d["current"], d["best_release"], d["snapshot"]
     behind = bool(best) and not cur.endswith("SNAPSHOT") and vkey(best) > vkey(cur)
+    stay = best if behind else cur
     if snap and d.get("problem"):
-        return f"CHECK {snap} BY HAND", [d["problem"]]
+        return f"CHECK {snap} BY HAND", [d["problem"]], cur
     if not snap or d.get("problem"):
         reasons = [d["problem"]] if d.get("problem") else []
         if cur.endswith("SNAPSHOT") and best:
-            return f"PIN {best} OR FIND THE SNAPSHOT'S BRANCH", reasons
-        return (f"UPGRADE to {best}" if behind else "UP TO DATE"), reasons
+            return f"PIN {best} OR FIND THE SNAPSHOT'S BRANCH", reasons, best
+        return (f"UPGRADE to {best}" if behind else "UP TO DATE"), reasons, stay
     commits = d["commits"]
     running = cur == snap
     if not commits:
         if running or cur.endswith("SNAPSHOT"):
-            return f"PIN {d['since_release']}", [f"{snap} has nothing since {d['since_release']}"]
-        return (f"UPGRADE to {best}" if behind else "UP TO DATE"), []
+            return f"PIN {d['since_release']}", [f"{snap} has nothing since {d['since_release']}"], d["since_release"]
+        return (f"UPGRADE to {best}" if behind else "UP TO DATE"), [], stay
     quiet = days_between(commits[-1][0], today)
     facts = [f"{len(commits)} unreleased commit(s)", f"last change {quiet} day(s) ago"]
     blockers = []
@@ -318,16 +332,146 @@ def recommend(d, today, settle_days):
         if used is not None and used < settle_days:
             blockers.append(f"here for {used} day(s) (< {settle_days})")
         if blockers:
-            return f"KEEP {snap}; WAIT TO RELEASE", blockers
-        return f"RELEASE {snap}, THEN PIN THE RELEASE", facts
+            return f"KEEP {snap}; WAIT TO RELEASE", blockers, cur
+        return f"RELEASE {snap}, THEN PIN THE RELEASE", facts, snap
     proven = [o for o in d["others"] if o["ci"] == "success" and
               (days_between(o["since"], today) is None or days_between(o["since"], today) >= settle_days)]
     prefix = f"UPGRADE to {best} NOW; " if behind else ""
     if blockers:
-        return prefix + f"WAIT on {snap}", blockers
+        return prefix + f"WAIT on {snap}", blockers, stay
     if proven:
-        return prefix + f"RELEASE {snap}, THEN MOVE TO IT", facts + [f"running in {', '.join(o['name'] for o in proven)}"]
-    return prefix + f"REVIEW {snap}: settled, but no distribution of ours runs it", facts
+        return (prefix + f"RELEASE {snap}, THEN MOVE TO IT",
+                facts + [f"running in {', '.join(o['name'] for o in proven)}"], snap)
+    return prefix + f"REVIEW {snap}: settled, but no distribution of ours runs it", facts, stay
+
+
+# ---------- module requirements ----------
+
+def parse_module_config(xml):
+    """{id, package, requires: {package: version spec or None}} from an omod's config.xml."""
+    def tag(name):
+        m = re.search(rf"<{name}>\s*([^<]+?)\s*</{name}>", xml)
+        return m.group(1) if m else None
+    requires = {}
+    block = re.search(r"<require_modules>(.*?)</require_modules>", xml, re.S)
+    for attrs, pkg in re.findall(r"<require_module\b([^>]*)>\s*([^<]+?)\s*</require_module>", block.group(1) if block else ""):
+        v = re.search(r'version\s*=\s*"([^"]*)"', attrs)
+        requires[pkg] = v.group(1).strip() if v and v.group(1).strip() else None
+    return dict(id=tag("id"), package=tag("package"), requires=requires)
+
+
+def _bound(v, fill):
+    b = base_version(v.replace("*", fill))
+    return b + [int(fill)] * (4 - len(b)) if b else None
+
+
+def version_matches(version, spec):
+    """Whether a module version meets a require_module version, as OpenMRS reads it: a single version is
+    a minimum, "a - b" is a range, "*" is a wildcard, and commas separate alternatives. None if unknown."""
+    if not spec:
+        return True
+    if "$" in spec or not base_version(version):
+        return None
+    have = _bound(version, "0")
+    for item in spec.split(","):
+        rng = re.fullmatch(r"\s*([\d.*]+)(?:-\w+)?\s+-\s+([\d.*]+)(?:-\w+)?\s*", item) or \
+            re.fullmatch(r"\s*([\d.*]+)\s*-\s*([\d.*]+)\s*", item)
+        if rng:
+            lo, hi = _bound(rng.group(1), "0"), _bound(rng.group(2), "999999")
+        elif "*" in item:
+            lo, hi = _bound(item.strip(), "0"), _bound(item.strip(), "999999")
+        else:
+            lo, hi = _bound(item.strip(), "0"), None
+        if lo is None:
+            return None
+        if have >= lo and (hi is None or have <= hi):
+            return True
+    return False
+
+
+def omod_artifact(a):
+    """The omod artifact of a module, from any of its artifacts (x-api, x-omod-common, x-omod)."""
+    return MODULE_ARTIFACT.sub("", a) + "-omod"
+
+
+def requirement_problems(versions, configs):
+    """Unmet require_modules in one set of versions.
+
+    versions: {package: (property, version)} for every module the distribution pins.
+    configs: {(package, version): parsed config.xml} for those that could be read.
+    Returns [dict(prop, version, needs, spec, have, kind)], kind "too old", "missing" or "unknown".
+    """
+    out = []
+    for pkg, (prop, version) in sorted(versions.items(), key=lambda kv: kv[1][0]):
+        cfg = configs.get((pkg, version))
+        for need, spec in sorted((cfg or {}).get("requires", {}).items()):
+            if need not in versions:
+                out.append(dict(prop=prop, version=version, needs=need, spec=spec, have=None, kind="missing"))
+                continue
+            have = versions[need][1]
+            ok = version_matches(have, spec)
+            if ok is not True:
+                out.append(dict(prop=prop, version=version, needs=need, spec=spec, have=have,
+                                kind="too old" if ok is False else "unknown"))
+    return out
+
+
+def check_requirements(src, rows):
+    """Unmet require_modules among the current versions and among the proposed ones."""
+    mods = [d for d in rows if MODULE_ARTIFACT.search(d["artifact"]) and d["artifact"] != ":".join(CORE)]
+    wanted = {(d["artifact"], v) for d in mods for v in (d["current"], d["proposed"]) if v}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found = dict(zip(wanted, pool.map(lambda w: src.module_config(*w[0].split(":"), w[1]), wanted)))
+    package = {}
+    for d in mods:
+        cfg = found.get((d["artifact"], d["current"])) or found.get((d["artifact"], d["proposed"]))
+        if cfg and cfg.get("package"):
+            package[d["artifact"]] = cfg["package"]
+        else:
+            package[d["artifact"]] = "org.openmrs.module." + omod_artifact(d["artifact"].split(":")[1])[:-len("-omod")]
+    configs = {(package[art], v): cfg for (art, v), cfg in found.items() if cfg and art in package}
+    result = {}
+    for which in ("current", "proposed"):
+        versions = {package[d["artifact"]]: (d["prop"], d[which]) for d in mods if d["artifact"] in package}
+        best = {package[d["artifact"]]: d["best_release"] for d in mods if d["artifact"] in package}
+        result[which] = requirement_problems(versions, configs)
+        for prob in result[which]:
+            if prob["kind"] == "too old":
+                fix = best.get(prob["needs"])
+                prob["fix"] = fix if fix and version_matches(fix, prob["spec"]) else None
+    result["unread"] = sorted(d["prop"] for d in mods if not found.get((d["artifact"], d["current"])))
+    return result
+
+
+class RemoteFile(io.RawIOBase):
+    """A read-only, seekable view of a URL through HTTP range requests, so zipfile can read one entry of a jar."""
+
+    def __init__(self, url, size):
+        self.url, self.size, self.pos = url, size, 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=0):
+        self.pos = {0: 0, 1: self.pos, 2: self.size}[whence] + offset
+        return self.pos
+
+    def readinto(self, b):
+        if self.pos >= self.size or not len(b):
+            return 0
+        end = min(self.pos + len(b), self.size) - 1
+        req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{end}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read()
+        b[:len(data)] = data
+        self.pos += len(data)
+        return len(data)
 
 
 # ---------- network ----------
@@ -406,6 +550,44 @@ class Sources:
                 return t
         return None
 
+    def _zip_entry(self, url, name):
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as r:
+            size = int(r.headers["Content-Length"])
+        with zipfile.ZipFile(io.BufferedReader(RemoteFile(url, size), 65536)) as z:
+            return z.read(name).decode("utf-8", "replace")
+
+    def module_config(self, g, a, v):
+        """Parsed config.xml of the omod for artifact a at version v, or None.
+
+        Placeholders a module left unfiltered (${x}) are filled from its own pom and parent pom.
+        """
+        omod = omod_artifact(a)
+        base = f"{self._path(g, omod)}/{v}/{omod}-{v}"
+        xml = None
+        for attempt in range(2):
+            for ext in (".jar", ".omod"):
+                try:
+                    xml = self._zip_entry(base + ext, "config.xml")
+                    break
+                except urllib.error.HTTPError as e:
+                    e.close()
+                except Exception:
+                    continue
+            if xml:
+                break
+        if xml is None:
+            return None
+        if "${" in xml:
+            pom = self.fetch(base + ".pom") or ""
+            parent = re.search(r"<parent>.*?<groupId>([^<]+)</groupId>.*?<artifactId>([^<]+)</artifactId>"
+                               r".*?<version>([^<]+)</version>.*?</parent>", pom, re.S)
+            if parent:
+                pg, pa, pv = parent.groups()
+                pom += self.fetch(f"{self._path(pg, pa)}/{pv}/{pa}-{pv}.pom") or ""
+            props = pom_props(pom)
+            xml = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), xml)
+        return parse_module_config(xml)
+
     def build_result(self, gh, ref):
         return ci_summary(self.gh_api(f"repos/{gh}/commits/{ref}/check-runs?per_page=100"),
                           self.gh_api(f"repos/{gh}/commits/{ref}/status"))
@@ -426,7 +608,7 @@ def check_dependency(src, prop, g, a, cur, target, repo, others, today, settle_d
              commits=[], build=None, advisory_failures=[], in_use_since=None, others=[], problem=None)
     if not releases and not snaps:
         d["problem"] = "not found in the Maven repository"
-        d["action"], d["reasons"] = "CHECK BY HAND", [d["problem"]]
+        d["action"], d["reasons"], d["proposed"] = "CHECK BY HAND", [d["problem"]], cur
         return d
 
     if (g, a) == CORE:
@@ -460,10 +642,10 @@ def check_dependency(src, prop, g, a, cur, target, repo, others, today, settle_d
         if cur == d["snapshot"]:
             d["in_use_since"] = in_use_since(repo, prop, cur)
         for o in others:
-            pin = o["pins"].get((g, a))
+            pin = o["pins"].get(module_key(g, a))
             if pin and pin[1] == d["snapshot"]:
                 d["others"].append(dict(name=o["name"], since=in_use_since(o["path"], pin[0], pin[1]), ci=o["ci"]))
-    d["action"], d["reasons"] = recommend(d, today, settle_days)
+    d["action"], d["reasons"], d["proposed"] = recommend(d, today, settle_days)
     return d
 
 
@@ -478,7 +660,29 @@ def load_other(src, path):
 
 # ---------- output ----------
 
-def text_report(core_info, rows, today):
+def requirement_lines(reqs):
+    def line(p):
+        need = p["needs"].replace("org.openmrs.module.", "")
+        if p["kind"] == "missing":
+            return f"  {p['prop']} {p['version']} needs {need} {p['spec'] or ''}".rstrip() + ", which the distribution does not include"
+        text = f"  {p['prop']} {p['version']} needs {need} {p['spec']}; has {p['have']}"
+        if p["kind"] == "unknown":
+            return text + " (can't compare)"
+        if p["kind"] == "too old":
+            return text + (f"; its best release {p['fix']} meets it" if p.get("fix")
+                           else "; no release that runs on this core meets it")
+        return text
+    out = ["", "## Module requirements (require_modules in each omod's config.xml)"]
+    for which, title in (("current", "Current versions"), ("proposed", "After the recommendations")):
+        probs = reqs[which]
+        out.append(f"{title}: " + ("all met" if not probs else f"{len(probs)} problem(s)"))
+        out += [line(p) for p in probs]
+    if reqs["unread"]:
+        out.append(f"Not checked (no omod config.xml found): {', '.join(reqs['unread'])}")
+    return out
+
+
+def text_report(core_info, rows, today, reqs=None):
     out = [f"Core: {core_info['current']} (line {core_info['line']}); modules checked against core {core_info['target']}."]
     if core_info["newer_lines"]:
         lines = ", ".join(f"{k}.x (newest {v})" for k, v in core_info["newer_lines"].items())
@@ -499,6 +703,8 @@ def text_report(core_info, rows, today):
     width = {c: max(len(r[c]) for r in table + [hdr]) for c in cols}
     for r in [hdr] + table:
         out.append("  ".join(r[c].ljust(width[c]) for c in cols).rstrip())
+    if reqs:
+        out += requirement_lines(reqs)
     for d in rows:
         if not (d["commits"] or d["reasons"] or d["others"]):
             continue
@@ -558,10 +764,11 @@ def main():
     core_info = dict(current=current_core, line=line_of(current_core), target=target,
                      newer_lines=newer_core_lines(core_releases, current_core),
                      others=[dict(name=o["name"], ci=o["ci"]) for o in others])
+    reqs = check_requirements(src, rows)
     if a.json:
-        print(json.dumps(dict(date=today.isoformat(), core=core_info, dependencies=rows), indent=2))
+        print(json.dumps(dict(date=today.isoformat(), core=core_info, dependencies=rows, requirements=reqs), indent=2))
     else:
-        print(text_report(core_info, rows, today))
+        print(text_report(core_info, rows, today, reqs))
 
 
 if __name__ == "__main__":

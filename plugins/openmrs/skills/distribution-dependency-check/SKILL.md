@@ -35,7 +35,11 @@ python3 -I <skill dir>/scripts/dependency_check.py <distro> [--compare-with <dir
   - advisory checks that fail (OWASP, Dependabot, Sonar), listed beside the build but not counted against it
   - since when this distribution has pinned the SNAPSHOT (from its git history)
   - which `--compare-with` distributions pin that SNAPSHOT, since when, and whether their own build is green
-- **`--json`** prints the same data as one document.
+- **Module requirements:** each omod's `require_modules` (from the `config.xml` in its published jar), checked twice: against the versions pinned now, and against the versions after the recommendations. A snapshot to be released and moved to stands in for its release. Problems are:
+  - **too old:** a required module is pinned below the version asked for
+  - **missing:** a required module isn't in the distribution
+  - **can't compare:** the module was published with an unresolved `${...}` placeholder. This is a defect in that module, not in the distribution
+- **`--json`** prints the same data as one document. Requirements are under `requirements.current` and `requirements.proposed`.
 
 ## Recommendations
 
@@ -99,7 +103,17 @@ Whenever you state a plan, including when you are blocked and waiting on the use
 | Core itself | The newest release on the current line, or that line's SNAPSHOT when asked. A new line only when asked |
 | A test-only dependency (e.g. testutils) | Match the other distributions |
 
-Checking that modules are compatible with each other (each omod's `require_modules`) is not covered yet. If a module upgrade raises another module's minimum version, a startup error will show it: read the error and bump that module.
+### Module requirements
+
+| Report says | What to do |
+|---|---|
+| A problem under "After the recommendations" only, "its best release X meets it" | The upgrade needs a companion upgrade: move the required module to X in the same change |
+| A problem under "After the recommendations" only, "no release … meets it" | Hold that upgrade: keep the current version or choose an older release whose requirements are met, and say why |
+| too old, in both lists | Already broken or tolerated today. Bump the required module, and check the startup log for the module refusing to start |
+| missing | Add the required module, unless the module is only meant to run alongside it in another distribution. Ask if unsure |
+| can't compare | Not blocking when the distribution already starts with it. Mention it as a fix for that module's maintainers |
+
+A clean requirements check doesn't replace the startup test: modules also fail on things `require_modules` doesn't declare.
 
 ## Boundaries
 
@@ -111,6 +125,7 @@ Checking that modules are compatible with each other (each omod's `require_modul
 - Taking the newest release without checking its required core.
 - Moving core to a new line (2.8.x → 2.9.x) because the report lists one, without being asked.
 - Trusting another distribution's pins. Its SNAPSHOT may be identical to the last release.
+- Upgrading one module without the companion upgrade its `require_modules` asks for.
 - Counting release-plugin, CI, SECURITY.md or bot version-update commits as unreleased work.
 - Letting an OWASP or Dependabot failure block a release. Report it beside the recommendation.
 - Calling a snapshot release-ready just because it is old, without evidence that it was tested after its last change.
