@@ -119,6 +119,43 @@ def on_line(versions, line):
     return [v for v in versions if line_of(v) == line]
 
 
+def _range_key(v):
+    b = base_version(v) or [0]
+    return (b + [0] * (4 - len(b)))[:max(4, len(b))], 0 if "SNAPSHOT" in v else 1
+
+
+def in_range(version, spec):
+    """True if version is within a Maven version range: [a,b), (a,b], [a,), (,b], [a], or several,
+    comma-joined. A bare version is a preference, not a restriction."""
+    sets = re.findall(r"([\[(])([^\])]*)([\])])", spec or "")
+    if not sets:
+        return True
+    k = _range_key(version)
+    for lo_b, body, hi_b in sets:
+        if "," not in body:
+            if k[0] == _range_key(body.strip())[0]:
+                return True
+            continue
+        lo, hi = (x.strip() for x in body.split(",", 1))
+        lo_ok = not lo or (k >= _range_key(lo) if lo_b == "[" else k > _range_key(lo))
+        hi_ok = not hi or (k <= _range_key(hi) if hi_b == "]" else k < _range_key(hi))
+        if lo_ok and hi_ok:
+            return True
+    return False
+
+
+def versions_plugin_rules(text):
+    """(ranges {property: spec}, excluded properties) from a pom's versions-maven-plugin configuration."""
+    ranges, excluded = {}, set()
+    for block in re.findall(r"<artifactId>\s*versions-maven-plugin\s*</artifactId>(.*?)</plugin>", text or "", re.S):
+        for name, spec in re.findall(r"<property>\s*<name>\s*([^<]+?)\s*</name>.*?<version>\s*([^<]+?)\s*</version>",
+                                     block, re.S):
+            ranges.setdefault(name, spec)
+        for m in re.findall(r"<excludeProperties>([^<]*)</excludeProperties>", block):
+            excluded |= {p.strip() for p in m.split(",") if p.strip()}
+    return ranges, excluded
+
+
 def newer_core_lines(releases, current):
     """{line: newest release} for core lines newer than `current`'s (a version or a line)."""
     cur = base_version(current)[:2]
@@ -246,7 +283,7 @@ def local_dependency_props(repo):
 def pom_chain(src, pom_path, repo, max_depth=6):
     """The distribution's pom and its parents, nearest first.
 
-    Each level: dict(where, local, path, gh, version, props, deps). A parent is read from the repo when
+    Each level: dict(where, local, path, gh, version, props, deps, rules). A parent is read from the repo when
     its relativePath points at it, otherwise from the Maven repository (e.g. pihcore for pihemr).
     """
     root = os.path.abspath(repo)
@@ -256,7 +293,8 @@ def pom_chain(src, pom_path, repo, max_depth=6):
     where, local, gh = os.path.relpath(path, root), True, None
     while text and len(levels) < max_depth:
         levels.append(dict(where=where, local=local, path=path if local else None, gh=gh,
-                           version=pom_version(text), props=properties_block(text), deps=dependency_props(text)))
+                           version=pom_version(text), props=properties_block(text), deps=dependency_props(text),
+                           rules=versions_plugin_rules(text)))
         parent = pom_parent(text)
         if not parent or not all(parent[:3]):
             break
@@ -372,6 +410,8 @@ def recommend(d, today, settle_days):
         return f"CHECK {snap} BY HAND", [d["problem"]], cur
     if not snap or d.get("problem"):
         reasons = [d["problem"]] if d.get("problem") else []
+        if cur.endswith("SNAPSHOT") and not best:
+            return "CHECK BY HAND", reasons + ["never released"], cur
         if cur.endswith("SNAPSHOT") and best and not moving:
             return f"PIN {best} OR FIND THE SNAPSHOT'S BRANCH", reasons, best
         return (f"UPGRADE to {best}" if behind else "UP TO DATE"), reasons, stay
@@ -690,7 +730,7 @@ class Sources:
     def guess_repo(self, artifact):
         mid = re.sub(r"-(omod|api)$", "", artifact)
         for org in self.github_orgs:
-            for name in (f"openmrs-module-{mid}", mid):
+            for name in (f"openmrs-module-{mid}", f"openmrs-owa-{mid}", mid):
                 if self.gh_api(f"repos/{org}/{name}"):
                     return f"{org}/{name}"
         return None
@@ -725,7 +765,13 @@ class Sources:
 
     def snapshot_branches(self, gh):
         """[(branch, snapshot version, core it needs)] for master/main/N.x branches building a SNAPSHOT."""
-        branches = [b["name"] for b in (self.gh_api(f"repos/{gh}/branches?per_page=100") or [])]
+        branches, page = [], 1
+        while True:
+            got = self.gh_api(f"repos/{gh}/branches?per_page=100" + (f"&page={page}" if page > 1 else "")) or []
+            branches += [b["name"] for b in got]
+            if len(got) < 100:
+                break
+            page += 1
         out = []
         for b in [b for b in branches if b in ("master", "main") or re.fullmatch(r"\d+(\.\d+)?\.x", b)]:
             pom = self.branch_pom(gh, b)
@@ -841,9 +887,11 @@ class Sources:
 
 
 def pick_snapshot(branches, target):
-    """The newest (branch, version, core) whose branch runs on the target core."""
+    """The (branch, version, core) to evaluate: master/main when it runs on the target core, otherwise the
+    newest N.x branch that does."""
     ok = [b for b in branches if core_ok(b[2], target) is not False]
-    return max(ok, key=lambda b: vkey(b[1])) if ok else None
+    main = [b for b in ok if b[0] in ("master", "main")]
+    return main[0] if main else max(ok, key=lambda b: vkey(b[1])) if ok else None
 
 
 # ---------- per dependency ----------
@@ -872,7 +920,7 @@ def check_dependency(src, e, target, repo, others, today, settle_days, want=None
              declared=e["declared"], artifact=f"{g}:{a}", current=cur, best_release=None, needs_core=None,
              needs_core_config=None, java=None, repo=None, snapshot=None, snapshot_branch=None, snapshot_core=None,
              since_release=None, commits=[], build=None, advisory_failures=[], in_use_since=None, others=[],
-             problem=None, releases=releases)
+             problem=None, releases=releases, range=e.get("range"))
     if not releases and not snaps:
         d["problem"] = "not found in the Maven repository"
         d["action"], d["reasons"], d["proposed"] = "CHECK BY HAND", [d["problem"]], cur
@@ -924,7 +972,26 @@ def check_dependency(src, e, target, repo, others, today, settle_days, want=None
     d["action"], d["reasons"], d["proposed"] = recommend(d, today, settle_days)
     if want:
         apply_want(src, d, want, None if (g, a) == CORE else target)
+    d["range_in"], d["excluded_in"] = e.get("range_in"), e.get("excluded")
     return d
+
+
+def versions_plugin_findings(rows):
+    """Where the versions-maven-plugin configuration disagrees with the recommendations. The ranges and
+    exclusions are not trusted: the recommendations ignore them, and this lists what to update."""
+    out = []
+    for d in rows:
+        rng = d.get("range")
+        if rng:
+            outside = sorted({v for v in (d["proposed"], d["best_release"]) if v and not in_range(v, rng)},
+                             key=vkey)
+            if outside:
+                out.append(f"<{d['prop']}> is held to {rng} in {d['range_in']}, which excludes "
+                           f"{', '.join(outside)}: widen or remove the range")
+        if d.get("excluded_in"):
+            out.append(f"<{d['prop']}> is excluded from the versions plugin in {d['excluded_in']}: "
+                       f"check that this is still intended")
+    return out
 
 
 def resolve_entries(src, repo, distro_path):
@@ -947,6 +1014,9 @@ def resolve_entries(src, repo, distro_path):
                  defined_in=(f"{lv['where']}" + (f" (github.com/{lv['gh']})" if lv["gh"] else "")) if lv
                  else os.path.relpath(distro_path, repo),
                  declared=r["prop"] in deps or e["kind"] == "war" or r.get("parent", False))
+        held = next(((lv2["rules"][0][r["prop"]], lv2["where"]) for lv2 in chain if r["prop"] in lv2["rules"][0]), None)
+        e["range"], e["range_in"] = held or (None, None)
+        e["excluded"] = next((lv2["where"] for lv2 in chain if r["prop"] in lv2["rules"][1]), None)
         version = r["version"]
         if lv is None:
             needle = f"{e['key']}={version}"
@@ -1018,6 +1088,8 @@ def text_report(info, rows, today, reqs=None):
     if undeclared:
         out += ["", "Not declared as a pom dependency (Maven vulnerability checks and the versions plugin won't see "
                     "them): " + ", ".join(undeclared)]
+    if info.get("versions_plugin"):
+        out += ["", "## versions-maven-plugin configuration to update"] + [f"  {c}" for c in info["versions_plugin"]]
     if info.get("reconciled"):
         out += ["", "## Adjusted so the recommended versions fit together"] + [f"  {c}" for c in info["reconciled"]]
     if reqs:
@@ -1108,6 +1180,7 @@ def main():
                 unresolved=unresolved)
     info["reconciled"] = reconcile(src, rows, target)
     reqs = check_requirements(src, rows, war["version"], target)
+    info["versions_plugin"] = versions_plugin_findings(rows)
     for d in rows:
         d.pop("releases", None)
     if a.json:

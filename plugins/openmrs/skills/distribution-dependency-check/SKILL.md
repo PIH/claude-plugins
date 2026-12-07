@@ -31,13 +31,14 @@ python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with
   - `--compare-with` takes our other **published** distributions, e.g. `org.pih.openmrs:pihemr-distro,org.pih.openmrs:pihmalawi-distro`. Their newest published version is read unless you give one.
   - The script needs `gh` logged in, and takes about a minute.
 - **Core** is an entry like any other: its best release and SNAPSHOT come from its current maintenance line (e.g. releases and the SNAPSHOT of 2.8.x), and it gets the same recommendations. The version recommended for core is the one the modules are checked against.
+- **versions-maven-plugin configuration** (`<property>` ranges and `<excludeProperties>` in any pom of the chain) is not trusted, since it is not reliably kept up to date. The recommendations ignore it. The section "versions-maven-plugin configuration to update" lists each range that excludes a recommended version or best release, and each excluded property, with the pom to change. Include those changes in the plan.
 - **`--want <id>=<version>`** (repeatable) takes a version the user says they need, for core or any entry, e.g. `--want openmrs-core=2.8.11-SNAPSHOT --want emrapi=3.6.0-SNAPSHOT`. `<id>` is the entry's id (`openmrs-core`, `emrapi`) or key (`omod.emrapi`). **Whenever the user names a version they need, pass it**, even one the report would not recommend (an unreleased SNAPSHOT with features they need, a release on another core line).
   - The row says "UPGRADE to X (requested)", and its reasons keep what the report would have recommended without the request ("without the request: …"). Carry that into the release recommendations: a wanted SNAPSHOT still needs releasing.
   - A wanted core is what the modules are checked against. A wanted core on another line moves core to that line; nothing else does.
   - The adjusting step never moves a wanted version. It brings other modules up to meet it where a release does, and lists what is still unmet "(requested, so not changed)": tell the user.
 - **Table:** one row per distro entry, core included. Each row shows:
   - the current version and the best release (for a module, the newest whose pom core and whose `config.xml` `<require_version>` both allow the recommended core)
-  - the latest SNAPSHOT (for a module, one that runs on the recommended core) and its branch (master, main or N.x; for core, the maintenance branch)
+  - the latest SNAPSHOT and its branch. For a module that is master/main, unless master needs a newer core; then the newest N.x branch that runs on it. For core, its maintenance branch.
   - the unreleased commits on that SNAPSHOT (release, CI and bot commits filtered out), and how long since the last one
   - the recommendation
 - **Details per dependency that has unreleased work:**

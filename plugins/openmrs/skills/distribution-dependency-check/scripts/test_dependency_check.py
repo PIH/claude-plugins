@@ -330,9 +330,10 @@ def module_sources(commits, build="success"):
 
 
 class CheckDependencyTests(unittest.TestCase):
-    def check(self, src, cur, others=(), target="2.8.11-SNAPSHOT", since=None):
+    def check(self, src, cur, others=(), target="2.8.11-SNAPSHOT", since=None, range=None, excluded=None):
         e = dict(key="omod.x", id="x", kind="omod", g="org.openmrs.module", a="x-omod", version=cur, prop="xVersion",
-                 defined_in="pom.xml", declared=True, since=lambda: since)
+                 defined_in="pom.xml", declared=True, since=lambda: since, range=range, range_in="pom.xml",
+                 excluded=excluded)
         return dr.check_dependency(src, e, target, "/nonexistent", list(others), TODAY, 14)
 
     def test_snapshot_on_maintenance_branch_others_run_it(self):
@@ -424,6 +425,63 @@ class CheckDependencyTests(unittest.TestCase):
         dr.apply_want(src, d, "3.0.0", "2.8.10")
         self.assertEqual(d["action"], "UPGRADE to 3.0.0 (requested)")
         self.assertIn("3.0.0 needs core 2.9.0; the core here is 2.8.10", d["reasons"])
+
+    def test_master_is_evaluated_unless_it_needs_a_newer_core(self):
+        branches = [("4.x", "4.4.0-SNAPSHOT", "2.8.0"), ("master", "5.0.0-SNAPSHOT", "2.8.0"), ("6.x", "6.1.0-SNAPSHOT", "2.8.0")]
+        self.assertEqual(dr.pick_snapshot(branches, "2.8.10")[0], "master")
+        newer_core = [("master", "5.0.0-SNAPSHOT", "3.0.0"), ("4.x", "4.4.0-SNAPSHOT", "2.8.0")]
+        self.assertEqual(dr.pick_snapshot(newer_core, "2.8.10")[0], "4.x")
+
+    def test_in_range(self):
+        self.assertTrue(dr.in_range("2.8.11-SNAPSHOT", "[2.8.0,2.8.999)"))
+        self.assertFalse(dr.in_range("2.9.0", "[2.8.0,2.8.999)"))
+        self.assertTrue(dr.in_range("3.6.0", "[3.2,3.99999]"))
+        self.assertFalse(dr.in_range("4.0.0-SNAPSHOT", "[3.2,3.99999]"))
+        self.assertTrue(dr.in_range("3.2.0", "[3.2,)"))
+        self.assertFalse(dr.in_range("3.2", "(3.2,)"))
+        self.assertTrue(dr.in_range("1.5", "(,1.0],[1.2,2.0)"))
+        self.assertFalse(dr.in_range("1.1", "(,1.0],[1.2,2.0)"))
+        self.assertTrue(dr.in_range("1.0", "[1.0]"))
+        self.assertTrue(dr.in_range("9.0", "1.0"))
+
+    def test_versions_plugin_rules(self):
+        text = """<plugin><groupId>org.codehaus.mojo</groupId><artifactId>versions-maven-plugin</artifactId>
+            <configuration><excludeProperties>sdkVersion, fooVersion</excludeProperties><properties>
+              <property><name>openMRSVersion</name><version>[2.8.0,2.8.999]</version></property>
+              <property><name>webservicesRestVersion</name><version>[3.2,3.99999]</version></property>
+            </properties></configuration></plugin>
+            <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.1</version></plugin>"""
+        self.assertEqual(dr.versions_plugin_rules(text), ({"openMRSVersion": "[2.8.0,2.8.999]",
+                                                           "webservicesRestVersion": "[3.2,3.99999]"},
+                                                          {"sdkVersion", "fooVersion"}))
+        self.assertEqual(dr.versions_plugin_rules("<project/>"), ({}, set()))
+
+    def test_never_released_snapshot_is_checked_by_hand(self):
+        d = dict(current="2.2.0-SNAPSHOT", best_release=None, snapshot=None, problem="no branch")
+        self.assertEqual(dr.recommend(d, TODAY, 14)[:2], ("CHECK BY HAND", ["no branch", "never released"]))
+
+    def test_snapshot_branches_reads_every_page(self):
+        gh = "o/r"
+        src = FakeSources(gh={f"repos/{gh}/branches?per_page=100": [{"name": f"b{i}"} for i in range(100)],
+                              f"repos/{gh}/branches?per_page=100&page=2": [{"name": "master"}],
+                              f"repos/{gh}/contents/pom.xml?ref=master": b64pom(pom("2.8.0", version="2.2.0-SNAPSHOT"))})
+        self.assertEqual(src.snapshot_branches(gh), [("master", "2.2.0-SNAPSHOT", "2.8.0")])
+
+    def test_versions_plugin_range_does_not_limit_the_recommendation_but_is_reported(self):
+        src = module_sources([commit("2026-09-01", "a", "LUI-214")])
+        src.urls[f"{BASE}/2.1.0/x-omod-2.1.0.pom"] = pom("2.7.0", scm_repo=GH, tag="2.1.0")
+        d = self.check(src, "2.1.0", range="[2.0,2.1.999]")
+        self.assertEqual((d["best_release"], d["proposed"]), ("2.2.0", "2.2.0"))
+        self.assertEqual(dr.versions_plugin_findings([d]), [
+            "<xVersion> is held to [2.0,2.1.999] in pom.xml, which excludes 2.2.0: widen or remove the range"])
+        d = self.check(src, "2.1.0", range="[2.0,2.99]")
+        self.assertEqual(dr.versions_plugin_findings([d]), [])
+
+    def test_excluded_property_is_reported_not_obeyed(self):
+        d = self.check(module_sources([]), "2.1.0", excluded="pom.xml")
+        self.assertEqual(d["action"], "UPGRADE to 2.2.0")
+        self.assertEqual(dr.versions_plugin_findings([d]), [
+            "<xVersion> is excluded from the versions plugin in pom.xml: check that this is still intended"])
 
     def test_missing_artifact(self):
         d = self.check(FakeSources(), "1.0.0")
