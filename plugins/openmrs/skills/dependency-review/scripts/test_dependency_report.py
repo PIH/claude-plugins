@@ -1,6 +1,7 @@
 import base64
 import datetime
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -183,10 +184,10 @@ class NetworkLogicTests(unittest.TestCase):
                           "2.8.11-SNAPSHOT")
         self.assertEqual((core["best"], core["note"], core["gh"]), ("2.8.10", "SNAPSHOT", None))
 
-    def test_unreleased_section_finds_snapshot_branch_and_flags_overdue(self):
+    def _legacyui_sources(self, ci_conclusion="success"):
         gh = "openmrs/openmrs-module-x"
         branch_pom = pom("2.7.3", version="2.3.0-SNAPSHOT", parent=("org.openmrs.module", "parent", "9"))
-        src = FakeSources(gh={
+        return gh, FakeSources(gh={
             f"repos/{gh}/branches?per_page=100": [{"name": "master"}, {"name": "2.x"}, {"name": "feature"}],
             f"repos/{gh}/contents/pom.xml?ref=master": {"content": base64.b64encode(
                 pom(version="3.0.0-SNAPSHOT").encode()).decode()},
@@ -196,14 +197,27 @@ class NetworkLogicTests(unittest.TestCase):
                 commit("2026-09-01", "a", "LUI-214: safeguard"),
                 commit("2026-11-17", "b", "LUI-222: portlets"),
             ]},
+            f"repos/{gh}/commits/2x/check-runs?per_page=100": None,
+            f"repos/{gh}/commits/2.x/check-runs?per_page=100": {"check_runs": [
+                {"name": "build / Build with Java 8", "status": "completed", "conclusion": ci_conclusion},
+                {"name": "owasp-dependency-check / OWASP Dependency Check", "status": "completed",
+                 "conclusion": "failure"}]},
         })
-        row = dict(prop="xVersion", cur="2.3.0-SNAPSHOT", gh=gh, tag=None, best="2.2.0",
-                   releases=["2.1.0", "2.2.0"])
-        out = "\n".join(dr.unreleased_section(src, row, "2.8.11-SNAPSHOT", 90, datetime.date(2026, 12, 7)))
-        self.assertIn("2.x vs 2.2.0: 2 unreleased commit(s); branch needs core 2.7.3  OVERDUE", out)
+
+    def test_unreleased_info_finds_snapshot_branch_ci_and_flags_overdue(self):
+        gh, src = self._legacyui_sources()
+        row = dict(prop="xVersion", cur="2.3.0-SNAPSHOT", gh=gh, tag=None, best="2.2.0", releases=["2.1.0", "2.2.0"])
+        with tempfile.TemporaryDirectory() as not_a_repo:
+            info = dr.unreleased_info(src, row, "2.8.11-SNAPSHOT", not_a_repo)
+        self.assertEqual((info["branch"], info["since"], info["branch_core"], info["ci"]), ("2.x", "2.2.0", "2.7.3", "success"))
+        self.assertEqual(info["advisory_failures"], ["owasp-dependency-check / OWASP Dependency Check"])
+        out = "\n".join(dr.format_info(info, datetime.date(2026, 12, 7), 90, 14))
+        self.assertIn("2.x vs 2.2.0: 2 unreleased commit(s); branch needs core 2.7.3; build success  OVERDUE", out)
+        self.assertIn("advisory checks failing: owasp-dependency-check / OWASP Dependency Check", out)
+        self.assertIn("in use here since unknown; release readiness: READY", out)
         self.assertIn("LUI-222: portlets", out)
 
-    def test_unreleased_section_warns_when_snapshot_needs_newer_core(self):
+    def test_unreleased_info_warns_when_snapshot_needs_newer_core(self):
         gh = "o/r"
         src = FakeSources(gh={
             f"repos/{gh}/branches?per_page=100": [{"name": "main"}],
@@ -213,9 +227,65 @@ class NetworkLogicTests(unittest.TestCase):
             f"repos/{gh}/compare/v4.0.0...main": {"commits": []},
         })
         row = dict(prop="p", cur="5.0.0-SNAPSHOT", gh=gh, tag=None, best="4.0.0", releases=["4.0.0"])
-        out = "\n".join(dr.unreleased_section(src, row, "2.8.11", 90, datetime.date(2026, 12, 7)))
+        with tempfile.TemporaryDirectory() as d:
+            info = dr.unreleased_info(src, row, "2.8.11", d)
+        out = "\n".join(dr.format_info(info, datetime.date(2026, 12, 7), 90, 14))
         self.assertIn("WARNING: 5.0.0-SNAPSHOT on main needs core 3.0.0", out)
         self.assertIn("main vs v4.0.0: 0 unreleased commit(s)", out)
+        self.assertIn("release readiness: NOTHING TO RELEASE", out)
+
+
+class ReadinessTests(unittest.TestCase):
+    today = datetime.date(2026, 12, 7)
+
+    def info(self, **kw):
+        base = dict(commits=[("2026-09-01", "a", "fix")], ci="success", core_ok=True, branch="2.x",
+                    branch_core="2.7.3", in_use_since="2026-10-01")
+        base.update(kw)
+        return base
+
+    def test_ready_when_settled_green_and_in_use(self):
+        self.assertEqual(dr.readiness(self.info(), self.today, 14), ("READY", []))
+
+    def test_not_ready_reasons(self):
+        verdict, reasons = dr.readiness(self.info(commits=[("2026-12-01", "a", "fix")], ci="failure",
+                                                  in_use_since="2026-12-05", core_ok=False), self.today, 14)
+        self.assertEqual(verdict, "NOT READY")
+        self.assertEqual(len(reasons), 4)
+        self.assertTrue(any("build on 2.x is failure" in r for r in reasons))
+        self.assertTrue(any("last change 6 day(s) ago" in r for r in reasons))
+        self.assertTrue(any("in use here for 2 day(s)" in r for r in reasons))
+
+    def test_nothing_to_release(self):
+        self.assertEqual(dr.readiness(self.info(commits=[]), self.today, 14)[0], "NOTHING TO RELEASE")
+
+    def test_ci_summary_ignores_advisory_checks_for_the_build_result(self):
+        runs = {"check_runs": [
+            {"name": "build / Build with Java 8", "status": "completed", "conclusion": "success"},
+            {"name": "build / Lint", "status": "completed", "conclusion": "skipped"},
+            {"name": "owasp-dependency-check / OWASP Dependency Check", "status": "completed", "conclusion": "failure"},
+            {"name": "Dependabot", "status": "completed", "conclusion": "failure"}]}
+        self.assertEqual(dr.ci_summary(runs, None),
+                         ("success", ["Dependabot", "owasp-dependency-check / OWASP Dependency Check"]))
+        self.assertEqual(dr.ci_summary(runs, {"statuses": [{"context": "ci/bamboo", "state": "failure"}]})[0], "failure")
+        self.assertEqual(dr.ci_summary({"check_runs": [{"name": "build", "status": "in_progress"}]}, None)[0], "pending")
+        self.assertEqual(dr.ci_summary(None, {"statuses": []}), ("none", []))
+
+    def test_in_use_since_reads_the_repo_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            def git(*args, date):
+                env = dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+                subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                               check=True, capture_output=True, env=env)
+            subprocess.run(["git", "init", "-q", d], check=True)
+            path = os.path.join(d, "pom.xml")
+            for v, date in (("1.0.0", "2026-01-01T00:00:00"), ("1.1.0-SNAPSHOT", "2026-03-01T00:00:00")):
+                with open(path, "w") as f:
+                    f.write(f"<xVersion>{v}</xVersion>")
+                git("add", "pom.xml", date=date)
+                git("commit", "-q", "-m", v, date=date)
+            self.assertEqual(dr.in_use_since(d, "xVersion", "1.1.0-SNAPSHOT"), "2026-03-01")
+            self.assertIsNone(dr.in_use_since(d, "xVersion", "9.9.9-SNAPSHOT"))
 
 
 if __name__ == "__main__":

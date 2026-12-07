@@ -9,13 +9,18 @@ Finds every ${property} that a repo uses as the version of a module, OWA, core o
 
 Then, for each property on a SNAPSHOT (or every module, with --all-unreleased), it finds the
 branch that publishes that SNAPSHOT and lists the commits on it since the previous release,
-leaving out release, CI and automated version-update commits. A snapshot whose oldest such commit
-is older than --overdue-days is marked OVERDUE.
+leaving out release, CI and automated version-update commits, with the branch head's CI result.
+A snapshot whose oldest such commit is older than --overdue-days is marked OVERDUE. Each SNAPSHOT
+also gets a release-readiness verdict: READY when it has unreleased commits, runs on the target
+core, its build and test checks are green (advisory OWASP/Dependabot/Sonar checks are listed, not counted), nothing has changed for --settle-days and this repo's git history shows it
+pinned for at least --settle-days; otherwise NOT READY with the reasons, or NOTHING TO RELEASE.
+--json prints the same data as one JSON document, for scheduled jobs.
 
 Read-only: it fetches Maven metadata and poms over HTTPS and reads GitHub through the gh CLI.
 
 Usage: python3 -I dependency_report.py <repo-dir> [--core 2.8.11-SNAPSHOT] [--all-unreleased]
-           [--overdue-days 90] [--maven-repo URL] [--github-orgs openmrs,PIH,Bahmni]
+           [--overdue-days 90] [--settle-days 14] [--json] [--maven-repo URL]
+           [--github-orgs openmrs,PIH,Bahmni]
 """
 import argparse
 import base64
@@ -286,30 +291,119 @@ def analyse(src, prop, g, a, cur, target):
                 note=note, gh=gh, tag=tag, releases=releases)
 
 
-def unreleased_section(src, row, target, overdue_days, today):
+def days_between(earlier, today):
+    return (today - datetime.date.fromisoformat(earlier)).days if earlier else None
+
+
+ADVISORY_CHECK = re.compile(r"owasp|dependency.?check|dependabot|sonar|codeql|vulnerab|dashboard|codecov|coverage", re.I)
+FAILED = ("failure", "error", "timed_out", "cancelled", "action_required", "startup_failure")
+
+
+def ci_summary(check_runs, status):
+    """(build result, failing advisory checks) for a branch head.
+
+    The build result (success/failure/pending/none) counts only build and test checks. Advisory checks
+    (OWASP, Dependabot, Sonar, CodeQL, coverage, vulnerability dashboards) never decide it; the ones that
+    failed are returned by name, to report beside it.
+    """
+    entries = [(c.get("name", ""), c.get("conclusion") or c.get("status")) for c in (check_runs or {}).get("check_runs", [])]
+    entries += [(x.get("context", ""), x.get("state")) for x in (status or {}).get("statuses", [])]
+    entries = [(n, st) for n, st in entries if st not in ("skipped", "neutral", None)]
+    advisory = sorted({n for n, st in entries if ADVISORY_CHECK.search(n) and st in FAILED})
+    states = [st for n, st in entries if not ADVISORY_CHECK.search(n)]
+    if not states:
+        build = "none"
+    elif any(st in FAILED for st in states):
+        build = "failure"
+    elif all(st == "success" for st in states):
+        build = "success"
+    else:
+        build = "pending"
+    return build, advisory
+
+
+def readiness(info, today, settle_days):
+    """(verdict, reasons) for releasing a SNAPSHOT the repo depends on.
+
+    READY needs: unreleased commits, a branch that runs on the target core, green build checks on the branch head,
+    no new commit for settle_days, and (when known) the repo running the SNAPSHOT for settle_days.
+    """
+    if not info["commits"]:
+        return "NOTHING TO RELEASE", ["no unreleased commits; pin the release instead"]
+    reasons = []
+    if info.get("core_ok") is False:
+        reasons.append(f"branch needs core {info['branch_core']}, newer than the target")
+    if info["ci"] != "success":
+        reasons.append(f"build on {info['branch']} is {info['ci']}")
+    quiet = days_between(info["commits"][-1][0], today)
+    if quiet is not None and quiet < settle_days:
+        reasons.append(f"last change {quiet} day(s) ago (< {settle_days})")
+    used = days_between(info.get("in_use_since"), today)
+    if used is not None and used < settle_days:
+        reasons.append(f"in use here for {used} day(s) (< {settle_days})")
+    return ("NOT READY" if reasons else "READY"), reasons
+
+
+def in_use_since(repo, prop, version):
+    """Date this repo's git history first pinned <prop>version</prop>, or None."""
+    r = subprocess.run(["git", "-C", repo, "log", "--reverse", "--format=%cs", "-S", f"<{prop}>{version}</{prop}>"],
+                       capture_output=True, text=True)
+    lines = r.stdout.split() if r.returncode == 0 else []
+    return lines[0] if lines else None
+
+
+def unreleased_info(src, row, target, repo):
+    """Unreleased work behind a pinned version: for a SNAPSHOT, its branch vs the previous release;
+    for a release, the default branch vs that release."""
     cur, gh = row["cur"], row["gh"]
-    lines = [f"### {row['prop']}  {cur}  (github.com/{gh})"]
+    info = dict(prop=row["prop"], current=cur, repo=gh, branch=None, since=None, branch_core=None, core_ok=None,
+                commits=[], ci=None, advisory_failures=[], in_use_since=None, problem=None)
     if cur.endswith("SNAPSHOT"):
         branch, pom = src.snapshot_branch(gh, cur)
         if not branch:
-            return lines + [f"  no master/main/N.x branch has version {cur}"]
+            info["problem"] = f"no master/main/N.x branch has version {cur}"
+            return info
         since = previous_release(row["releases"], cur)
-        snap_core = pom_requirements(pom)[0] if pom else "?"
-        if core_ok(snap_core, target) is False:
-            lines.append(f"  WARNING: {cur} on {branch} needs core {snap_core}, newer than {target}")
+        info["branch_core"] = pom_requirements(pom)[0] if pom else "?"
+        info["core_ok"] = core_ok(info["branch_core"], target)
+        info["in_use_since"] = in_use_since(repo, row["prop"], cur)
     else:
         branch = (src.gh_api(f"repos/{gh}") or {}).get("default_branch", "master")
-        since, snap_core = cur, None
+        since = cur
+    info["branch"] = branch
     if not since:
-        return lines + ["  no earlier release to compare with"]
+        info["problem"] = "no earlier release to compare with"
+        return info
     tag = src.find_tag(gh, since, row.get("tag") if since == row["best"] else None)
     if not tag:
-        return lines + [f"  release tag for {since} not found"]
-    commits = substantive_commits(src.gh_api(f"repos/{gh}/compare/{tag}...{branch}"))
-    flag = "  OVERDUE" if is_overdue(commits, today, overdue_days) else ""
-    core_note = f"; branch needs core {snap_core}" if snap_core else ""
-    lines.append(f"  {branch} vs {tag}: {len(commits)} unreleased commit(s){core_note}{flag}")
-    lines += [f"    {d} {s} {m}" for d, s, m in commits]
+        info["problem"] = f"release tag for {since} not found"
+        return info
+    info["since"] = tag
+    info["commits"] = sorted(substantive_commits(src.gh_api(f"repos/{gh}/compare/{tag}...{branch}")))
+    info["ci"], info["advisory_failures"] = ci_summary(
+        src.gh_api(f"repos/{gh}/commits/{branch}/check-runs?per_page=100"),
+        src.gh_api(f"repos/{gh}/commits/{branch}/status"))
+    return info
+
+
+def format_info(info, today, overdue_days, settle_days):
+    lines = [f"### {info['prop']}  {info['current']}  (github.com/{info['repo']})"]
+    if info["problem"]:
+        return lines + [f"  {info['problem']}"]
+    if info["core_ok"] is False:
+        lines.append(f"  WARNING: {info['current']} on {info['branch']} needs core {info['branch_core']}")
+    flag = "  OVERDUE" if is_overdue(info["commits"], today, overdue_days) else ""
+    core_note = f"; branch needs core {info['branch_core']}" if info["branch_core"] else ""
+    lines.append(f"  {info['branch']} vs {info['since']}: {len(info['commits'])} unreleased commit(s){core_note}; "
+                 f"build {info['ci']}{flag}")
+    if info.get("advisory_failures"):
+        lines.append(f"  advisory checks failing: {', '.join(info['advisory_failures'])}")
+    if info["current"].endswith("SNAPSHOT"):
+        used = info["in_use_since"] or "unknown"
+        verdict, reasons = readiness(info, today, settle_days)
+        lines.append(f"  in use here since {used}; release readiness: {verdict}" +
+                     (f" ({'; '.join(reasons)})" if reasons else ""))
+    lines += [f"    {d} {s} {m}" for d, s, m in info["commits"]]
     return lines
 
 
@@ -320,6 +414,9 @@ def main():
     ap.add_argument("--all-unreleased", action="store_true",
                     help="also list unreleased commits for modules pinned to a release")
     ap.add_argument("--overdue-days", type=int, default=90)
+    ap.add_argument("--settle-days", type=int, default=14,
+                    help="days without a new commit, and in use here, before a SNAPSHOT counts as ready to release")
+    ap.add_argument("--json", action="store_true", help="print one JSON document instead of the text report")
     ap.add_argument("--maven-repo", default=MAVEN_REPO)
     ap.add_argument("--github-orgs", default=",".join(GITHUB_ORGS))
     a = ap.parse_args()
@@ -334,20 +431,30 @@ def main():
     with ThreadPoolExecutor(max_workers=8) as pool:
         rows = list(pool.map(lambda w: analyse(src, *w, target), work))
 
+    today = datetime.date.today()
+    todo = [r for r in rows if r["gh"] and r["releases"] and (r["cur"].endswith("SNAPSHOT") or a.all_unreleased)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        infos = list(pool.map(lambda r: unreleased_info(src, r, target, a.repo), todo))
+
+    if a.json:
+        for i in infos:
+            i["overdue"] = is_overdue(i["commits"], today, a.overdue_days)
+            if i["current"].endswith("SNAPSHOT") and not i["problem"]:
+                i["readiness"], i["readiness_reasons"] = readiness(i, today, a.settle_days)
+        print(json.dumps(dict(target_core=target, date=today.isoformat(),
+                              dependencies=[{k: v for k, v in r.items() if k != "releases"} for r in rows],
+                              unreleased=infos), indent=2))
+        return
+
     cols = ("prop", "cur", "best", "snap", "core", "java", "note")
     hdr = dict(prop="property", cur="current", best=f"best release (core<={target})", snap="latest snapshot",
                core="needs core", java="java", note="note")
     width = {c: max(len(str(r[c])) for r in rows + [hdr]) for c in cols}
     for r in [hdr] + rows:
         print("  ".join(str(r[c]).ljust(width[c]) for c in cols).rstrip())
-
-    today = datetime.date.today()
-    todo = [r for r in rows if r["gh"] and r["releases"] and (r["cur"].endswith("SNAPSHOT") or a.all_unreleased)]
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        sections = list(pool.map(lambda r: unreleased_section(src, r, target, a.overdue_days, today), todo))
-    for s in sections:
+    for i in infos:
         print()
-        print("\n".join(s))
+        print("\n".join(format_info(i, today, a.overdue_days, a.settle_days)))
 
 
 if __name__ == "__main__":
