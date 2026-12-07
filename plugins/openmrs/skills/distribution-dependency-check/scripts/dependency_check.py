@@ -7,9 +7,10 @@ Their ${properties} are resolved through the distribution's pom and its parents,
 (pihemr's come from pihcore), and the report says which pom sets each version: that is where to change it.
 For every entry, core included, it looks at:
 
-  - the newest release that runs on the target core (both the pom's core and config.xml's
-    <require_version> must allow it)
-  - the newest SNAPSHOT that runs on the target core, on master/main or an N.x branch: the commits
+  - the newest release (for a module: that runs on the core recommended for the distribution; both
+    the pom's core and config.xml's <require_version> must allow it)
+  - the newest SNAPSHOT (for a module: on master/main or an N.x branch, running on that core; for
+    core: on the maintenance branch, e.g. 2.8.x): the commits
     on it since the previous release (release, CI and bot commits left out), when it last changed,
     and whether its build passes (advisory OWASP/Dependabot/Sonar checks are listed separately)
   - how long the distribution has pinned that SNAPSHOT, from the history of the pom that sets it
@@ -23,13 +24,17 @@ It then checks each omod's config.xml (require_version, require_modules) against
 recommended versions, and lists entries no pom declares as a dependency (so Maven vulnerability checks
 and the versions plugin miss them).
 
-The target core stays on the distribution's current maintenance line (e.g. 2.8.x): its newest
-release on that line, or the line's SNAPSHOT if the distribution already pins it. Pass --core to
-evaluate another line; that is a deliberate decision, never the default.
+Core is evaluated like any other entry, within its current maintenance line (releases and the SNAPSHOT
+of e.g. 2.8.x). Its recommended version is the core the modules are checked against.
+
+--want ID=VERSION (repeatable) takes a version the user needs, for core (openmrs-core) or any entry: it
+replaces that entry's recommendation, the row keeps what would have been recommended without it, and
+the rest is fitted around it (modules are checked against a wanted core; a wanted core on another line
+moves core to that line, which is never done otherwise).
 
 Read-only: Maven metadata, poms and jars over HTTPS, GitHub through the gh CLI, local git history.
 
-Usage: python3 -I dependency_check.py <distro-repo> [--compare-with G:A[:V][,G:A...]] [--core VERSION]
+Usage: python3 -I dependency_check.py <distro-repo> [--compare-with G:A[:V][,G:A...]] [--want ID=VERSION ...]
            [--settle-days 14] [--json] [--maven-repo URL] [--github-orgs openmrs,PIH,Bahmni]
 """
 import argparse
@@ -114,19 +119,8 @@ def on_line(versions, line):
     return [v for v in versions if line_of(v) == line]
 
 
-def core_target(current, releases, explicit=None):
-    """The core version modules are checked against: --core if given, otherwise the newest version
-    on the current core's maintenance line (the current SNAPSHOT counts if it is newer)."""
-    if explicit:
-        return explicit
-    line = on_line(releases, line_of(current))
-    if not line or vkey(current) > vkey(line[-1]):
-        return current
-    return line[-1]
-
-
 def newer_core_lines(releases, current):
-    """{line: newest release} for core lines newer than the current one."""
+    """{line: newest release} for core lines newer than `current`'s (a version or a line)."""
     cur = base_version(current)[:2]
     out = {}
     for r in releases:
@@ -371,19 +365,20 @@ def recommend(d, today, settle_days):
     proposed for release stands in for that release.
     """
     cur, best, snap = d["current"], d["best_release"], d["snapshot"]
-    behind = bool(best) and not cur.endswith("SNAPSHOT") and vkey(best) > vkey(cur)
+    moving = d.get("other_line", False)  # core, evaluated on a line other than the one it is on
+    behind = bool(best) and (moving or (not cur.endswith("SNAPSHOT") and vkey(best) > vkey(cur)))
     stay = best if behind else cur
     if snap and d.get("problem"):
         return f"CHECK {snap} BY HAND", [d["problem"]], cur
     if not snap or d.get("problem"):
         reasons = [d["problem"]] if d.get("problem") else []
-        if cur.endswith("SNAPSHOT") and best:
+        if cur.endswith("SNAPSHOT") and best and not moving:
             return f"PIN {best} OR FIND THE SNAPSHOT'S BRANCH", reasons, best
         return (f"UPGRADE to {best}" if behind else "UP TO DATE"), reasons, stay
     commits = d["commits"]
     running = cur == snap
     if not commits:
-        if running or cur.endswith("SNAPSHOT"):
+        if running or (cur.endswith("SNAPSHOT") and not moving):
             return f"PIN {d['since_release']}", [f"{snap} has nothing since {d['since_release']}"], d["since_release"]
         return (f"UPGRADE to {best}" if behind else "UP TO DATE"), [], stay
     quiet = days_between(commits[-1][0], today)
@@ -501,8 +496,10 @@ def reconcile(src, rows, core, rounds=8):
     its current one is checked against config.xml (require_version and require_modules) within the whole
     proposed set. A requirement that is newly unmet is fixed by a companion upgrade when the required
     module's best release meets it; otherwise the module steps back to the newest release between its
-    current and proposed versions whose requirements are met, or holds at its current version. Repeats
-    until nothing changes, since a step back can unsettle modules that needed the newer version.
+    current and proposed versions whose requirements are met, or holds at its current version. A version
+    the user asked for (--want) is never changed: other modules come up to meet it where a release does,
+    and what is still unmet is reported. Repeats until nothing changes, since a step back can unsettle
+    modules that needed the newer version.
     Returns the changes made, as text.
     """
     mods = sorted((d for d in rows if d["kind"] == "omod"), key=lambda d: d["id"])
@@ -558,7 +555,7 @@ def reconcile(src, rows, core, rounds=8):
                 y = by_pkg.get(need)
                 best = y and y["best_release"]
                 if kind == "too old" and best and version_matches(best, spec) and best != y["proposed"] \
-                        and best not in ruled_out[y["id"]]:
+                        and best not in ruled_out[y["id"]] and not y.get("wanted"):
                     note = f"needed by {d['id']} {d['proposed']}"
                     y["proposed"], y["action"] = best, f"UPGRADE to {best} ({note})"
                     y["reasons"] = y["reasons"] + [note]
@@ -567,6 +564,12 @@ def reconcile(src, rows, core, rounds=8):
                 else:
                     blocking[(need, kind)] = spec
             if not blocking:
+                continue
+            if d.get("wanted"):
+                why = describe(d, d["proposed"], blocking) + " (requested, so not changed)"
+                if why not in changes:
+                    changes.append(why)
+                    d["reasons"] = d["reasons"] + [why]
                 continue
             old, why = d["proposed"], describe(d, d["proposed"], blocking)
             ruled_out[d["id"]].add(old)
@@ -589,8 +592,9 @@ def reconcile(src, rows, core, rounds=8):
     return changes
 
 
-def check_requirements(src, rows, core=None):
-    """Unmet require_version and require_modules among the current versions and among the proposed ones."""
+def check_requirements(src, rows, core=None, proposed_core=None):
+    """Unmet require_version and require_modules among the current versions (on `core`) and among the
+    proposed ones (on `proposed_core`, which defaults to `core`)."""
     mods = [d for d in rows if d["kind"] == "omod"]
     wanted = {(d["artifact"], v) for d in mods for v in (d["current"], d["proposed"]) if v}
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -604,7 +608,7 @@ def check_requirements(src, rows, core=None):
     for which in ("current", "proposed"):
         versions = {package[d["artifact"]]: (d["id"], d[which]) for d in mods}
         best = {package[d["artifact"]]: d["best_release"] for d in mods}
-        result[which] = requirement_problems(versions, configs, core)
+        result[which] = requirement_problems(versions, configs, core if which == "current" else proposed_core or core)
         for prob in result[which]:
             if prob["kind"] == "too old":
                 fix = best.get(prob["needs"])
@@ -844,9 +848,24 @@ def pick_snapshot(branches, target):
 
 # ---------- per dependency ----------
 
-def check_dependency(src, e, target, repo, others, today, settle_days):
+def apply_want(src, d, want, target=None):
+    """Replace d's recommendation with a version the user asked for, keeping the one it replaces as a reason."""
+    was, cur = d["action"], d["current"]
+    verb = "KEEP" if want == cur else "UPGRADE to" if vkey(want) > vkey(cur) else "MOVE to"
+    d["wanted"], d["proposed"], d["action"] = want, want, f"{verb} {want} (requested)"
+    reasons = [f"without the request: {was}"] + d["reasons"]
+    if target and d["kind"] == "omod":
+        g, a = d["artifact"].split(":")
+        core, spec = src.requirements(g, a, want)[0], src.config_core(g, a, want)
+        if core_ok(core, target) is False or (spec and version_matches(target, spec) is False):
+            reasons.append(f"{want} needs core {spec or core}; the core here is {target}")
+    d["reasons"] = reasons
+
+
+def check_dependency(src, e, target, repo, others, today, settle_days, want=None):
     """Facts and a recommendation for one distro entry (from distro_entries, resolved, with `where` and
-    `since` lookups filled in by main)."""
+    `since` lookups filled in by main). target: for a module, the core it must run on; ignored for core,
+    which is evaluated on its own line, or on the wanted version's. want: a version the user asked for."""
     g, a, cur = e["g"], e["a"], e["version"]
     releases, snaps = src.versions(g, a)
     d = dict(key=e["key"], id=e["id"], kind=e["kind"], prop=e["prop"], defined_in=e["defined_in"],
@@ -857,10 +876,13 @@ def check_dependency(src, e, target, repo, others, today, settle_days):
     if not releases and not snaps:
         d["problem"] = "not found in the Maven repository"
         d["action"], d["reasons"], d["proposed"] = "CHECK BY HAND", [d["problem"]], cur
+        if want:
+            apply_want(src, d, want)
         return d
 
     if (g, a) == CORE:
-        line = line_of(target)
+        line = line_of(want or cur)
+        d["other_line"] = line != line_of(cur)
         d["best_release"] = (on_line(releases, line) or [None])[-1]
         d["repo"] = CORE_REPO
         line_snaps = on_line(snaps, line)
@@ -900,6 +922,8 @@ def check_dependency(src, e, target, repo, others, today, settle_days):
             if o["pins"].get((e["kind"], e["id"])) == d["snapshot"]:
                 d["others"].append(dict(name=o["name"], since=None, published=o["published"], ci=o["ci"]))
     d["action"], d["reasons"], d["proposed"] = recommend(d, today, settle_days)
+    if want:
+        apply_want(src, d, want, None if (g, a) == CORE else target)
     return d
 
 
@@ -966,10 +990,11 @@ def requirement_lines(reqs):
 def text_report(info, rows, today, reqs=None):
     core = info["core"]
     out = [f"Distribution: {info['distro_file']}",
-           f"Core: {core['current']} (line {core['line']}); modules checked against core {core['target']}."]
+           f"Core: {core['current']}, evaluated on the {core['line']}.x line; modules checked against its "
+           f"{'requested' if core.get('wanted') else 'recommended'} version, {core['target']}."]
     if core["newer_lines"]:
         lines = ", ".join(f"{k}.x (newest {v})" for k, v in core["newer_lines"].items())
-        out.append(f"Newer core lines exist: {lines}. Moving to one is a separate decision (--core).")
+        out.append(f"Newer core lines exist: {lines}. Moving to one is a separate decision (--want openmrs-core=VERSION).")
     if info["others"]:
         out.append("Compared with: " + ", ".join(f"{o['name']} (build {o['ci']})" for o in info["others"]))
     out.append("Versions are set in: " + ", ".join(info["defined_in"]))
@@ -1029,7 +1054,9 @@ def main():
     ap.add_argument("repo", help="local clone of the distribution (the repo holding its openmrs-distro.properties)")
     ap.add_argument("--compare-with", default="",
                     help="comma-separated published distributions, groupId:artifactId[:version]")
-    ap.add_argument("--core", help="evaluate against this core instead of the current line's newest (a new line is a deliberate decision)")
+    ap.add_argument("--want", action="append", default=[], metavar="ID=VERSION",
+                    help="a version the user needs, e.g. openmrs-core=2.8.11-SNAPSHOT or emrapi=3.6.0; repeatable. "
+                         "ID is the distro entry's id or key (omod.emrapi)")
     ap.add_argument("--settle-days", type=int, default=14,
                     help="days a snapshot must go unchanged, and be in use, before it is recommended for release")
     ap.add_argument("--json", action="store_true", help="print one JSON document instead of the text report")
@@ -1046,9 +1073,15 @@ def main():
     if not war:
         ap.error("war.openmrs is missing or unresolved")
     core_releases, core_snaps = src.versions(*CORE)
-    if a.core and a.core not in core_releases + core_snaps:
-        ap.error(f"--core {a.core}: no such openmrs-core version in {a.maven_repo}")
-    target = core_target(war["version"], core_releases, a.core)
+    wants = {}
+    for w in a.want:
+        name, _, version = w.partition("=")
+        e = next((e for e in entries if name.strip() in (e["id"], e["key"])), None)
+        if not e or not version.strip():
+            ap.error(f"--want {w}: expected ID=VERSION with ID a distro entry (e.g. openmrs-core, emrapi)")
+        if version.strip() not in sum(src.versions(e["g"], e["a"]), []):
+            ap.error(f"--want {w}: no such {e['g']}:{e['a']} version in {a.maven_repo}")
+        wants[e["key"]] = version.strip()
     today = datetime.date.today()
 
     coords = [c.strip() for c in a.compare_with.split(",") if c.strip()]
@@ -1061,17 +1094,20 @@ def main():
         if not o:
             ap.error(f"--compare-with: could not read {DISTRO_FILE} from {c}")
         others.append(o)
+    core_row = check_dependency(src, war, None, a.repo, others, today, a.settle_days, wants.get(war["key"]))
+    target = core_row["proposed"]
     with ThreadPoolExecutor(max_workers=8) as pool:
-        rows = list(pool.map(lambda e: check_dependency(src, e, target, a.repo, others, today, a.settle_days), entries))
+        rows = list(pool.map(lambda e: core_row if e is war else check_dependency(
+            src, e, target, a.repo, others, today, a.settle_days, wants.get(e["key"])), entries))
 
     info = dict(distro_file=os.path.relpath(distro_path, a.repo),
                 defined_in=sorted({d["defined_in"] for d in rows}),
-                core=dict(current=war["version"], line=line_of(war["version"]), target=target,
-                          newer_lines=newer_core_lines(core_releases, war["version"])),
+                core=dict(current=war["version"], line=line_of(target), target=target, wanted=bool(core_row.get("wanted")),
+                          newer_lines=newer_core_lines(core_releases, target)),
                 others=[dict(name=o["name"], ci=o["ci"], published=o["published"]) for o in others],
                 unresolved=unresolved)
     info["reconciled"] = reconcile(src, rows, target)
-    reqs = check_requirements(src, rows, target)
+    reqs = check_requirements(src, rows, war["version"], target)
     for d in rows:
         d.pop("releases", None)
     if a.json:

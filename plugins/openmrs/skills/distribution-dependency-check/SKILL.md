@@ -23,17 +23,21 @@ For one distribution, look at **every dependency's newest compatible release and
 
 ```
 python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with <groupId:artifactId[:version]>,...]
-        [--core X] [--settle-days 14] [--json]
+        [--want <id>=<version> ...] [--settle-days 14] [--json]
 ```
 
 - **Before running:**
   - Pull the distribution's repo. A parent outside the repo (e.g. pihcore) is read from Maven at the version the distribution's pom names.
   - `--compare-with` takes our other **published** distributions, e.g. `org.pih.openmrs:pihemr-distro,org.pih.openmrs:pihmalawi-distro`. Their newest published version is read unless you give one.
   - The script needs `gh` logged in, and takes about a minute.
-- **`--core`** checks the modules against another core: a new line, only when the user asks for it.
+- **Core** is an entry like any other: its best release and SNAPSHOT come from its current maintenance line (e.g. releases and the SNAPSHOT of 2.8.x), and it gets the same recommendations. The version recommended for core is the one the modules are checked against.
+- **`--want <id>=<version>`** (repeatable) takes a version the user says they need, for core or any entry, e.g. `--want openmrs-core=2.8.11-SNAPSHOT --want emrapi=3.6.0-SNAPSHOT`. `<id>` is the entry's id (`openmrs-core`, `emrapi`) or key (`omod.emrapi`). **Whenever the user names a version they need, pass it**, even one the report would not recommend (an unreleased SNAPSHOT with features they need, a release on another core line).
+  - The row says "UPGRADE to X (requested)", and its reasons keep what the report would have recommended without the request ("without the request: …"). Carry that into the release recommendations: a wanted SNAPSHOT still needs releasing.
+  - A wanted core is what the modules are checked against. A wanted core on another line moves core to that line; nothing else does.
+  - The adjusting step never moves a wanted version. It brings other modules up to meet it where a release does, and lists what is still unmet "(requested, so not changed)": tell the user.
 - **Table:** one row per distro entry, core included. Each row shows:
-  - the current version and the best release (the newest whose pom core and whose `config.xml` `<require_version>` both allow the target)
-  - the latest SNAPSHOT that runs on the target core, and its branch (master, main or N.x)
+  - the current version and the best release (for a module, the newest whose pom core and whose `config.xml` `<require_version>` both allow the recommended core)
+  - the latest SNAPSHOT (for a module, one that runs on the recommended core) and its branch (master, main or N.x; for core, the maintenance branch)
   - the unreleased commits on that SNAPSHOT (release, CI and bot commits filtered out), and how long since the last one
   - the recommendation
 - **Details per dependency that has unreleased work:**
@@ -44,8 +48,8 @@ python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with
   - which `--compare-with` distributions contain that SNAPSHOT, when they were published, and whether their own build is green
 - **Not declared as a pom dependency:** distro entries Maven tooling can't see.
 - **Adjusted so the recommended versions fit together:** recommendations start one module at a time; then any upgrade that would break a `config.xml` requirement in the recommended set is fixed. Either the required module's best release comes along as a companion upgrade ("UPGRADE to X (needed by …)"), or the module steps back to the newest release that fits ("UPGRADE to X, NOT Y") or stays where it is ("HOLD at X"), with the reason. A problem the current version already has never holds an upgrade back.
-- **Module requirements:** each omod's `require_version` (core) and `require_modules`, from the `config.xml` in its published jar. Both are checked twice: against the versions pinned now, and against the versions after the recommendations. A snapshot to be released and moved to stands in for its release. Problems are:
-  - **requires core:** the module's `config.xml` doesn't allow the target core
+- **Module requirements:** each omod's `require_version` (core) and `require_modules`, from the `config.xml` in its published jar. Both are checked twice: against the versions pinned now (on the current core), and against the versions after the recommendations (on the recommended core). A snapshot to be released and moved to stands in for its release. Problems are:
+  - **requires core:** the module's `config.xml` doesn't allow the core
   - **too old:** a required module is pinned below the version asked for
   - **missing:** a required module isn't in the distribution
   - **can't compare:** the module was published with an unresolved `${...}` placeholder. This is a defect in that module, not in the distribution
@@ -65,6 +69,7 @@ python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with
 | WAIT on S | S changed recently or its build fails | Upgrade to the best release meanwhile if the row says so; re-check later |
 | UPGRADE to X (needed by M V) | A companion upgrade another recommended upgrade requires | Upgrade both in the same change |
 | UPGRADE to X, NOT Y / HOLD at X | Y would break a module requirement no release on this core fixes | Take X; say what Y needs. Y waits for that release or a core move |
+| UPGRADE / MOVE to X (requested), KEEP X (requested) | The user asked for X (`--want`) | Take X. Report the "without the request" reason, and any requirement it leaves unmet |
 | CHECK … BY HAND | Missing tag, repo or artifact | Look it up yourself |
 
 **Before recommending any release, check the evidence:**
@@ -76,13 +81,13 @@ python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with
 ## Updating the distribution
 
 Whenever you state a plan, including when you are blocked and waiting on the user, it has these five parts, in order:
-1. **Core:** the target, and that it stays on its current line.
+1. **Core:** the report's recommendation for core, which stays on its current line.
 2. **Versions:** each module's newest release that runs on that core, with major upgrades checked against the repo.
 3. **Tests:** the repo's acceptance tests, run as its CI does, on the upgrade path and a fresh install. These are required before anything is pushed.
 4. **Release recommendations:** which SNAPSHOTs should be released and which should wait. You recommend these; you never cut a release.
 5. **Push:** a feature branch only, after the tests pass, and only if the user asked for it.
 
-1. **Target core:** the distribution's current line, unless the user asked for another. PIH examples: the pihemr family (pihemr, zl, ces, lesotho, pihsl, pihliberia) inherits versions from pihcore's `pom.xml`, so changes go in pihcore. pihmalawi-emr and rwandaemr set their own.
+1. **Core:** the report's recommendation for it, on its current line, unless the user named a version (`--want openmrs-core=…`). PIH examples: the pihemr family (pihemr, zl, ces, lesotho, pihsl, pihliberia) inherits versions from pihcore's `pom.xml`, so changes go in pihcore. pihmalawi-emr and rwandaemr set their own.
 2. **Pick versions** using the table below. Check each release's Java against the repo's compiler target and the Java in the core image.
 3. **Major upgrades** (the first number changes):
    - Read the changes between the release tags: `git log --no-merges <old>..<new>`, or `gh api repos/<o>/<r>/compare/<old>...<new>`.

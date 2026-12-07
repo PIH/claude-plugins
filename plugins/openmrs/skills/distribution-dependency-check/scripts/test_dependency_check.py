@@ -83,16 +83,10 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(dr.previous_release(["4.2.0", "4.3.0", "5.0.0"], "4.4.0-SNAPSHOT"), "4.3.0")
         self.assertIsNone(dr.previous_release([], "1.0.0-SNAPSHOT"))
 
-    def test_core_target_stays_on_the_current_line(self):
-        rel = ["2.7.9", "2.8.9", "2.8.10", "2.9.0", "3.0.0"]
-        self.assertEqual(dr.core_target("2.8.7", rel), "2.8.10")
-        self.assertEqual(dr.core_target("2.8.11-SNAPSHOT", rel), "2.8.11-SNAPSHOT")
-        self.assertEqual(dr.core_target("2.10.0-SNAPSHOT", rel), "2.10.0-SNAPSHOT")
-        self.assertEqual(dr.core_target("2.8.7", rel, explicit="2.9.0"), "2.9.0")
-
     def test_newer_core_lines(self):
         rel = ["2.7.9", "2.8.10", "2.9.0", "2.9.1", "2.10.0", "3.0.0"]
         self.assertEqual(dr.newer_core_lines(rel, "2.8.11-SNAPSHOT"), {"2.9": "2.9.1", "2.10": "2.10.0", "3.0": "3.0.0"})
+        self.assertEqual(dr.newer_core_lines(rel, "2.10"), {"3.0": "3.0.0"})
 
     def test_pick_snapshot_takes_newest_that_runs_on_target(self):
         branches = [("master", "3.0.0-SNAPSHOT", "2.9.0"), ("2.x", "2.3.0-SNAPSHOT", "2.7.3"), ("1.x", "1.9.0-SNAPSHOT", "?")]
@@ -370,26 +364,66 @@ class CheckDependencyTests(unittest.TestCase):
         self.assertIn("set by <xVersion> in pom.xml", out)
         self.assertIn("Not declared as a pom dependency (Maven vulnerability checks and the versions plugin won't see "
                       "them): omod.x", out)
-        self.assertIn("Newer core lines exist: 2.9.x (newest 2.9.1). Moving to one is a separate decision (--core).", out)
+        self.assertIn("Core: 2.8.11-SNAPSHOT, evaluated on the 2.8.x line; modules checked against its recommended "
+                      "version, 2.8.11-SNAPSHOT.", out)
+        self.assertIn("Newer core lines exist: 2.9.x (newest 2.9.1). Moving to one is a separate decision (--want openmrs-core=VERSION).", out)
         self.assertIn("2.3.0-SNAPSHOT (2.x)", out)
         self.assertIn("why: snapshot build is failure; last change 7 day(s) ago (< 14)", out)
         self.assertIn("2026-11-30 bbbbbbbb LUI-222: portlets", out)
 
-    def test_core_uses_the_line_snapshot(self):
+    def core(self, current, want=None, last_change="2026-10-01"):
         api = f"{REPO}/org/openmrs/api/openmrs-api"
+        ok = {"check_runs": [{"name": "build", "status": "completed", "conclusion": "success"}]}
         src = FakeSources(urls={f"{api}/maven-metadata.xml": metadata("2.8.9", "2.8.10", "2.8.11-SNAPSHOT", "2.9.0",
-                                                                       "2.10.0-SNAPSHOT")},
+                                                                       "2.9.1-SNAPSHOT", "2.10.0-SNAPSHOT")},
                           gh={f"repos/{dr.CORE_REPO}/git/ref/tags/2.8.10": {"ref": "x"},
+                              f"repos/{dr.CORE_REPO}/git/ref/tags/2.9.0": {"ref": "y"},
                               f"repos/{dr.CORE_REPO}/compare/2.8.10...2.8.x": {"commits": [
-                                  commit("2026-10-01", "a", "TRUNK-6842: fix")]},
-                              f"repos/{dr.CORE_REPO}/commits/2.8.x/check-runs?per_page=100": {"check_runs": [
-                                  {"name": "build", "status": "completed", "conclusion": "success"}]}})
+                                  commit(last_change, "a", "TRUNK-6842: fix")]},
+                              f"repos/{dr.CORE_REPO}/compare/2.9.0...2.9.x": {"commits": [
+                                  commit(last_change, "b", "TRUNK-6900: fix")]},
+                              f"repos/{dr.CORE_REPO}/commits/2.8.x/check-runs?per_page=100": ok,
+                              f"repos/{dr.CORE_REPO}/commits/2.9.x/check-runs?per_page=100": ok})
         e = dict(key="war.openmrs", id="openmrs-core", kind="war", g=dr.CORE[0], a=dr.CORE[1],
-                 version="2.8.11-SNAPSHOT", prop="openMRSVersion", defined_in="pom.xml", declared=True, since=None)
-        row = dr.check_dependency(src, e, "2.8.11-SNAPSHOT", "/nonexistent", [], TODAY, 14)
+                 version=current, prop="openMRSVersion", defined_in="pom.xml", declared=True, since=None)
+        return dr.check_dependency(src, e, None, "/nonexistent", [], TODAY, 14, want)
+
+    def test_core_uses_the_line_snapshot(self):
+        row = self.core("2.8.11-SNAPSHOT")
         self.assertEqual((row["best_release"], row["snapshot"], row["snapshot_branch"], row["since_release"]),
                          ("2.8.10", "2.8.11-SNAPSHOT", "2.8.x", "2.8.10"))
         self.assertEqual(row["action"], "RELEASE 2.8.11-SNAPSHOT, THEN PIN THE RELEASE")
+
+    def test_core_behind_on_its_line_upgrades_and_waits_like_a_module(self):
+        row = self.core("2.8.7", last_change="2026-12-04")
+        self.assertEqual(row["action"], "UPGRADE to 2.8.10 NOW; WAIT on 2.8.11-SNAPSHOT")
+        self.assertEqual(row["proposed"], "2.8.10")
+
+    def test_core_on_a_settled_line_snapshot_others_run_is_released_then_adopted(self):
+        row = self.core("2.8.7")
+        self.assertEqual(row["action"], "UPGRADE to 2.8.10 NOW; REVIEW 2.8.11-SNAPSHOT: settled, but no distribution "
+                                        "of ours runs it")
+        self.assertEqual(row["proposed"], "2.8.10")
+
+    def test_wanted_core_snapshot_replaces_the_recommendation_and_keeps_it_as_a_reason(self):
+        row = self.core("2.8.7", want="2.8.11-SNAPSHOT", last_change="2026-12-04")
+        self.assertEqual((row["action"], row["proposed"]), ("UPGRADE to 2.8.11-SNAPSHOT (requested)", "2.8.11-SNAPSHOT"))
+        self.assertEqual(row["reasons"][:2], ["without the request: UPGRADE to 2.8.10 NOW; WAIT on 2.8.11-SNAPSHOT",
+                                              "last change 3 day(s) ago (< 14)"])
+
+    def test_wanted_core_on_another_line_evaluates_that_line(self):
+        row = self.core("2.8.11-SNAPSHOT", want="2.9.0", last_change="2026-12-04")
+        self.assertEqual((row["best_release"], row["snapshot"], row["snapshot_branch"]), ("2.9.0", "2.9.1-SNAPSHOT", "2.9.x"))
+        self.assertEqual(row["action"], "UPGRADE to 2.9.0 (requested)")
+        self.assertIn("without the request: UPGRADE to 2.9.0 NOW; WAIT on 2.9.1-SNAPSHOT", row["reasons"])
+
+    def test_wanted_module_that_needs_a_newer_core_says_so(self):
+        d = self.check(module_sources([]), "2.2.0")
+        src = FakeSources(urls={f"{BASE}/3.0.0/x-omod-3.0.0.pom": pom("2.9.0")})
+        d["action"], d["reasons"] = "UP TO DATE", []
+        dr.apply_want(src, d, "3.0.0", "2.8.10")
+        self.assertEqual(d["action"], "UPGRADE to 3.0.0 (requested)")
+        self.assertIn("3.0.0 needs core 2.9.0; the core here is 2.8.10", d["reasons"])
 
     def test_missing_artifact(self):
         d = self.check(FakeSources(), "1.0.0")
@@ -650,6 +684,18 @@ class ReconcileTests(unittest.TestCase):
         dr.reconcile(src, rows, "2.8.10")
         self.assertEqual(rows[0]["action"], "HOLD at 3.4")
         self.assertIn("x 4.0 requires core 2.9.0", rows[0]["reasons"])
+
+    def test_a_wanted_version_is_never_moved(self):
+        src = ReconcileSrc({("x-omod", "4.0"): config_xml("x", needs(reporting="1.25")), ("x-omod", "3.4"): config_xml("x", {}),
+                            ("z-omod", "2.0"): config_xml("z", needs(x="5.0")), ("z-omod", "1.0"): config_xml("z", {})})
+        x = mod("x", "3.4", "4.0", releases=["3.4", "4.0"], action="UPGRADE to 4.0 (requested)")
+        x["wanted"] = "4.0"
+        z = mod("z", "1.0", "2.0", releases=["1.0", "2.0"])
+        x["best_release"] = "5.0"
+        changes = dr.reconcile(src, [x, z], "2.8.10")
+        self.assertEqual((x["proposed"], x["action"]), ("4.0", "UPGRADE to 4.0 (requested)"))
+        self.assertIn("x 4.0 needs reporting 1.25, which the distribution lacks (requested, so not changed)", changes)
+        self.assertEqual(z["proposed"], "1.0")
 
     def test_holding_one_module_cascades_to_modules_that_needed_it(self):
         src = ReconcileSrc({("x-omod", "4.0"): config_xml("x", needs(reporting="1.0")), ("x-omod", "3.4"): config_xml("x", {}),

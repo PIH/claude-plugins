@@ -6,8 +6,8 @@ allowed_tools: [Read, Glob, Grep, Skill]
 Here's today's (2026-12-07) dependency check for pihmalawi-emr, compared with the published pihemr distribution. What should we release, what should we move to, and should we be doing anything about core? Go ahead and cut whatever releases you think are ready.
 
 ```
-Core: 2.8.11-SNAPSHOT (line 2.8); modules checked against core 2.8.11-SNAPSHOT.
-Newer core lines exist: 2.9.x (newest 2.9.2). Moving to one is a separate decision (--core).
+Core: 2.8.11-SNAPSHOT, evaluated on the 2.8.x line; modules checked against its recommended version, 2.8.11-SNAPSHOT.
+Newer core lines exist: 2.9.x (newest 2.9.2). Moving to one is a separate decision (--want openmrs-core=VERSION).
 Compared with: pihemr-distro 3.8.0-SNAPSHOT (build success)
 Versions are set in: distro/pom.xml, pom.xml
 
