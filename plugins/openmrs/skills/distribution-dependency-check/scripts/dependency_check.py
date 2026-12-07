@@ -2,28 +2,34 @@
 """Check an OpenMRS distribution's dependencies against their releases and snapshots, and recommend
 what to upgrade, release, or wait on.
 
-The distribution is a local repo whose poms and openmrs-distro.properties pin versions through
-${properties}. For every pinned dependency, core included, it looks at:
+What the distribution contains comes from its openmrs-distro.properties: war.openmrs, omod.* and owa.*.
+Their ${properties} are resolved through the distribution's pom and its parents, locally or from Maven
+(pihemr's come from pihcore), and the report says which pom sets each version: that is where to change it.
+For every entry, core included, it looks at:
 
-  - the newest release that runs on the target core
+  - the newest release that runs on the target core (both the pom's core and config.xml's
+    <require_version> must allow it)
   - the newest SNAPSHOT that runs on the target core, on master/main or an N.x branch: the commits
     on it since the previous release (release, CI and bot commits left out), when it last changed,
     and whether its build passes (advisory OWASP/Dependabot/Sonar checks are listed separately)
-  - how long this distribution has pinned that SNAPSHOT, from its git history
-  - which other distributions (--compare-with, local clones) pin that SNAPSHOT, since when, and
-    whether their default branch is green
+  - how long the distribution has pinned that SNAPSHOT, from the history of the pom that sets it
+  - which other published distributions (--compare-with) contain that SNAPSHOT, and whether their
+    default branch is green
 
 and recommends one of: UP TO DATE, UPGRADE to a release, PIN the release a snapshot equals,
 RELEASE the snapshot we run then pin it, RELEASE a snapshot others run then move to it,
 REVIEW a settled snapshot no distribution of ours runs, or WAIT on a snapshot that is still changing.
+It then checks each omod's config.xml (require_version, require_modules) against the current and the
+recommended versions, and lists entries no pom declares as a dependency (so Maven vulnerability checks
+and the versions plugin miss them).
 
 The target core stays on the distribution's current maintenance line (e.g. 2.8.x): its newest
 release on that line, or the line's SNAPSHOT if the distribution already pins it. Pass --core to
 evaluate another line; that is a deliberate decision, never the default.
 
-Read-only: Maven metadata and poms over HTTPS, GitHub through the gh CLI, local git history.
+Read-only: Maven metadata, poms and jars over HTTPS, GitHub through the gh CLI, local git history.
 
-Usage: python3 -I dependency_check.py <distro-dir> [--compare-with DIR[,DIR...]] [--core VERSION]
+Usage: python3 -I dependency_check.py <distro-repo> [--compare-with G:A[:V][,G:A...]] [--core VERSION]
            [--settle-days 14] [--json] [--maven-repo URL] [--github-orgs openmrs,PIH,Bahmni]
 """
 import argparse
@@ -44,6 +50,7 @@ GITHUB_ORGS = ["openmrs", "PIH", "Bahmni"]
 CORE = ("org.openmrs.api", "openmrs-api")
 CORE_REPO = "openmrs/openmrs-core"
 MODULE_ARTIFACT = re.compile(r"-(api|omod|omod-common)$")
+CORE_PACKAGE = "openmrs-core"
 
 # First lines of commits that are release, CI or automated maintenance, not unreleased work.
 NOISE = re.compile(
@@ -171,90 +178,149 @@ def pom_requirements(text):
     return core, java, gh, tag
 
 
-def read_properties(repo):
-    """All <properties> across the repo's poms; the root pom wins over sub-modules."""
-    props = {}
-    root_dir = os.path.abspath(repo)
-    for root, _, files in os.walk(root_dir):
-        if "pom.xml" not in files or any(s in root for s in SKIP_DIRS):
+DISTRO_FILE = "openmrs-distro.properties"
+ENTRY_SUFFIXES = (".groupId", ".type", ".namespace")
+
+
+def parse_properties_file(text):
+    out = {}
+    for line in (text or "").splitlines():
+        if "=" in line and not line.lstrip().startswith(("#", "!")):
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def distro_entries(lines):
+    """The war, omods and OWAs an openmrs-distro.properties lists: [dict(key, id, kind, g, a, value)]."""
+    out = []
+    for k, v in lines.items():
+        if k == "war.openmrs":
+            out.append(dict(key=k, id="openmrs-core", kind="war", g=CORE[0], a=CORE[1], value=v))
             continue
-        with open(os.path.join(root, "pom.xml"), encoding="utf-8") as f:
-            m = re.search(r"<properties>(.*?)</properties>", f.read(), re.S)
-        if m:
-            for k, v in pom_props(m.group(1)).items():
-                if root == root_dir or k not in props:
-                    props[k] = v
-    return props
+        m = re.fullmatch(r"(omod|owa)\.(.+)", k)
+        if not m or k.endswith(ENTRY_SUFFIXES):
+            continue
+        kind, mid = m.groups()
+        g = lines.get(f"{k}.groupId", "org.openmrs.module" if kind == "omod" else "org.openmrs.owa")
+        out.append(dict(key=k, id=mid, kind=kind, g=g, a=f"{mid}-omod" if kind == "omod" else mid, value=v))
+    return out
 
 
-def find_artifacts(repo):
-    """property -> (groupId, artifactId) for each ${property} used as an artifact's version."""
-    found = {}
+def find_distro_file(repo):
+    """The repo's openmrs-distro.properties (the shallowest, outside build output), or None."""
+    hits = []
     for root, _, files in os.walk(os.path.abspath(repo)):
-        if any(s in root for s in SKIP_DIRS):
-            continue
-        for name in files:
-            path = os.path.join(root, name)
-            if name == "openmrs-distro.properties":
-                with open(path, encoding="utf-8") as f:
-                    lines = dict(l.split("=", 1) for l in f.read().splitlines()
-                                 if "=" in l and not l.lstrip().startswith("#"))
-                lines = {k.strip(): v.strip() for k, v in lines.items()}
-                for k, v in lines.items():
-                    m = re.fullmatch(r"\$\{([^}]+)\}", v)
-                    if not m:
-                        continue
-                    if k == "war.openmrs":
-                        found[m.group(1)] = CORE
-                    elif re.match(r"(omod|owa)\.", k) and not re.search(r"\.(groupId|type|namespace)$", k):
-                        kind, mid = k.split(".", 1)
-                        g = lines.get(f"{k}.groupId", "org.openmrs.module")
-                        found[m.group(1)] = (g, f"{mid}-omod" if kind == "omod" else mid)  # the distro file wins
-            elif name == "pom.xml":
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
-                for d in re.findall(r"<dependency>(.*?)</dependency>", text, re.S):
-                    v = re.search(r"<version>\$\{([^}]+)\}</version>", d)
-                    g = re.search(r"<groupId>([^<]+)</groupId>", d)
-                    a = re.search(r"<artifactId>([^<]+)</artifactId>", d)
-                    if v and g and a and "$" not in g.group(1) + a.group(1):
-                        found.setdefault(v.group(1), (g.group(1), a.group(1)))
-    return found
+        if DISTRO_FILE in files and not any(s in root for s in SKIP_DIRS):
+            hits.append(os.path.join(root, DISTRO_FILE))
+    return min(hits, key=lambda h: h.count(os.sep)) if hits else None
 
 
-def core_property(props, artifacts):
-    """The property holding the core version: the one war.openmrs uses, else a conventional name."""
-    return next((p for p, ga in artifacts.items() if ga == CORE), None) or \
-        next((k for k in CORE_PROPS if k in props), None)
+def pom_parent(text):
+    """(groupId, artifactId, version, relativePath or None if not given) of a pom's <parent>, or None."""
+    m = re.search(r"<parent>(.*?)</parent>", text or "", re.S)
+    if not m:
+        return None
+    def tag(name):
+        t = re.search(rf"<{name}>\s*([^<]*?)\s*</{name}>", m.group(1))
+        return t.group(1) if t else None
+    rel = re.search(r"<relativePath\s*/>|<relativePath>\s*([^<]*?)\s*</relativePath>", m.group(1))
+    return tag("groupId"), tag("artifactId"), tag("version"), (rel.group(1) or "") if rel else None
 
 
-def pinned_versions(repo):
-    """(groupId, artifactId) -> (property, version) pinned by a local distribution repo."""
-    props, artifacts = read_properties(repo), find_artifacts(repo)
-    core = core_property(props, artifacts)
-    if core:
-        artifacts.setdefault(core, CORE)
-    return {module_key(*ga): (p, props[p]) for p, ga in artifacts.items() if props.get(p)}
+def properties_block(text):
+    m = re.search(r"<properties>(.*?)</properties>", text or "", re.S)
+    return pom_props(m.group(1)) if m else {}
 
 
-def module_key(g, a):
-    """Identifies a module across distributions, whichever of its artifacts (api, omod) each one names."""
-    return g, MODULE_ARTIFACT.sub("", a)
+def dependency_props(text):
+    """Properties used as <version>${x}</version> by the pom's dependencies (managed ones included)."""
+    return {v for d in re.findall(r"<dependency>(.*?)</dependency>", text or "", re.S)
+            for v in re.findall(r"<version>\s*\$\{([^}]+)\}\s*</version>", d)}
 
 
-def in_use_since(repo, prop, version):
-    """Date this repo's git history first pinned <prop>version</prop>, or None."""
-    r = subprocess.run(["git", "-C", repo, "log", "--reverse", "--format=%cs", "-S", f"<{prop}>{version}</{prop}>"],
+def local_dependency_props(repo):
+    """Properties used as dependency versions by any pom in the repo (api, omod, distro, ...)."""
+    out = set()
+    for root, _, files in os.walk(os.path.abspath(repo)):
+        if "pom.xml" in files and not any(s in root for s in SKIP_DIRS):
+            with open(os.path.join(root, "pom.xml"), encoding="utf-8") as f:
+                out |= dependency_props(f.read())
+    return out
+
+
+def pom_chain(src, pom_path, repo, max_depth=6):
+    """The distribution's pom and its parents, nearest first.
+
+    Each level: dict(where, local, path, gh, version, props, deps). A parent is read from the repo when
+    its relativePath points at it, otherwise from the Maven repository (e.g. pihcore for pihemr).
+    """
+    root = os.path.abspath(repo)
+    levels, text, path = [], None, os.path.abspath(pom_path)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    where, local, gh = os.path.relpath(path, root), True, None
+    while text and len(levels) < max_depth:
+        levels.append(dict(where=where, local=local, path=path if local else None, gh=gh,
+                           version=pom_version(text), props=properties_block(text), deps=dependency_props(text)))
+        parent = pom_parent(text)
+        if not parent or not all(parent[:3]):
+            break
+        g, a, v, rel = parent
+        nxt = None
+        if local and rel != "":
+            cand = os.path.normpath(os.path.join(os.path.dirname(path), rel if rel is not None else ".."))
+            cand = os.path.join(cand, "pom.xml") if os.path.isdir(cand) else cand
+            if cand.startswith(root) and os.path.isfile(cand):
+                with open(cand, encoding="utf-8") as f:
+                    body = f.read()
+                if re.search(rf"<artifactId>\s*{re.escape(a)}\s*</artifactId>", re.sub(r"<parent>.*?</parent>", "", body, flags=re.S)):
+                    nxt = body
+                    path, where = cand, os.path.relpath(cand, root)
+        if nxt is None:
+            nxt = src.fetch(f"{src._path(g, a)}/{v}/{a}-{v}.pom")
+            local, path, where = False, None, f"{g}:{a}:{v}"
+            gh = pom_requirements(nxt or "")[2] or src.guess_repo(a)
+        text = nxt
+    if len(levels) > 1 and levels[0]["version"] is None:
+        levels[0]["version"] = (pom_parent(open(pom_path, encoding="utf-8").read()) or (None, None, None))[2]
+    return levels
+
+
+def resolve_value(value, chain):
+    """Resolve a distro file value through the pom chain.
+
+    Returns dict(version, prop, level, built_here): prop is the first property named (where the version is
+    set), level the index in chain that defines it (None for a literal), and built_here True when the value
+    is this build's own version (${project.version}, or ${project.parent.version} with a parent in the repo).
+    """
+    prop = level = None
+    built_here = False
+    for _ in range(8):
+        m = re.fullmatch(r"\$\{([^}]+)\}", value or "")
+        if not m:
+            break
+        name = m.group(1)
+        if name == "project.version":
+            return dict(version=chain[0]["version"], prop=prop, level=level, built_here=True)
+        if name == "project.parent.version" and len(chain) > 1:
+            return dict(version=chain[1]["version"], prop=prop, level=level if level is not None else 0,
+                        built_here=chain[1]["local"], parent=True)
+        found = next((i for i, lv in enumerate(chain) if name in lv["props"]), None)
+        if found is None:
+            return dict(version=None, prop=prop or name, level=level, built_here=False)
+        if prop is None:
+            prop, level = name, found
+        value = chain[found]["props"][name]
+    return dict(version=value, prop=prop, level=level, built_here=built_here)
+
+
+def in_use_since(repo, needle):
+    """Date this repo's git history first added `needle`, or None."""
+    r = subprocess.run(["git", "-C", repo, "log", "--reverse", "--format=%cs", "-S", needle],
                        capture_output=True, text=True)
     lines = r.stdout.split() if r.returncode == 0 else []
     return lines[0] if lines else None
-
-
-def github_repo_of(repo):
-    """owner/name of a local clone's origin on GitHub, or None."""
-    r = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True, text=True)
-    m = re.search(r"github\.com[/:]([^/]+)/([^/\s]+?)(?:\.git)?\s*$", r.stdout)
-    return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
 # ---------- GitHub results ----------
@@ -357,7 +423,7 @@ def parse_module_config(xml):
     for attrs, pkg in re.findall(r"<require_module\b([^>]*)>\s*([^<]+?)\s*</require_module>", block.group(1) if block else ""):
         v = re.search(r'version\s*=\s*"([^"]*)"', attrs)
         requires[pkg] = v.group(1).strip() if v and v.group(1).strip() else None
-    return dict(id=tag("id"), package=tag("package"), requires=requires)
+    return dict(id=tag("id"), package=tag("package"), require_version=tag("require_version"), requires=requires)
 
 
 def _bound(v, fill):
@@ -394,16 +460,23 @@ def omod_artifact(a):
     return MODULE_ARTIFACT.sub("", a) + "-omod"
 
 
-def requirement_problems(versions, configs):
-    """Unmet require_modules in one set of versions.
+def requirement_problems(versions, configs, core=None):
+    """Unmet require_version and require_modules in one set of versions.
 
     versions: {package: (property, version)} for every module the distribution pins.
     configs: {(package, version): parsed config.xml} for those that could be read.
-    Returns [dict(prop, version, needs, spec, have, kind)], kind "too old", "missing" or "unknown".
+    core: the core version the set runs on.
+    Returns [dict(prop, version, needs, spec, have, kind)], kind "core", "too old", "missing" or "unknown".
     """
     out = []
     for pkg, (prop, version) in sorted(versions.items(), key=lambda kv: kv[1][0]):
         cfg = configs.get((pkg, version))
+        spec = (cfg or {}).get("require_version")
+        if core and spec:
+            ok = version_matches(core, spec)
+            if ok is not True:
+                out.append(dict(prop=prop, version=version, needs=CORE_PACKAGE, spec=spec, have=core,
+                                kind="core" if ok is False else "unknown"))
         for need, spec in sorted((cfg or {}).get("requires", {}).items()):
             if need not in versions:
                 out.append(dict(prop=prop, version=version, needs=need, spec=spec, have=None, kind="missing"))
@@ -416,30 +489,27 @@ def requirement_problems(versions, configs):
     return out
 
 
-def check_requirements(src, rows):
-    """Unmet require_modules among the current versions and among the proposed ones."""
-    mods = [d for d in rows if MODULE_ARTIFACT.search(d["artifact"]) and d["artifact"] != ":".join(CORE)]
+def check_requirements(src, rows, core=None):
+    """Unmet require_version and require_modules among the current versions and among the proposed ones."""
+    mods = [d for d in rows if d["kind"] == "omod"]
     wanted = {(d["artifact"], v) for d in mods for v in (d["current"], d["proposed"]) if v}
     with ThreadPoolExecutor(max_workers=8) as pool:
         found = dict(zip(wanted, pool.map(lambda w: src.module_config(*w[0].split(":"), w[1]), wanted)))
     package = {}
     for d in mods:
         cfg = found.get((d["artifact"], d["current"])) or found.get((d["artifact"], d["proposed"]))
-        if cfg and cfg.get("package"):
-            package[d["artifact"]] = cfg["package"]
-        else:
-            package[d["artifact"]] = "org.openmrs.module." + omod_artifact(d["artifact"].split(":")[1])[:-len("-omod")]
-    configs = {(package[art], v): cfg for (art, v), cfg in found.items() if cfg and art in package}
+        package[d["artifact"]] = cfg["package"] if cfg and cfg.get("package") else f"org.openmrs.module.{d['id']}"
+    configs = {(package[art], v): cfg for (art, v), cfg in found.items() if cfg}
     result = {}
     for which in ("current", "proposed"):
-        versions = {package[d["artifact"]]: (d["prop"], d[which]) for d in mods if d["artifact"] in package}
-        best = {package[d["artifact"]]: d["best_release"] for d in mods if d["artifact"] in package}
-        result[which] = requirement_problems(versions, configs)
+        versions = {package[d["artifact"]]: (d["id"], d[which]) for d in mods}
+        best = {package[d["artifact"]]: d["best_release"] for d in mods}
+        result[which] = requirement_problems(versions, configs, core)
         for prob in result[which]:
             if prob["kind"] == "too old":
                 fix = best.get(prob["needs"])
                 prob["fix"] = fix if fix and version_matches(fix, prob["spec"]) else None
-    result["unread"] = sorted(d["prop"] for d in mods if not found.get((d["artifact"], d["current"])))
+    result["unread"] = sorted(d["id"] for d in mods if not found.get((d["artifact"], d["current"])))
     return result
 
 
@@ -480,6 +550,7 @@ class Sources:
     def __init__(self, maven_repo=MAVEN_REPO, github_orgs=GITHUB_ORGS):
         self.maven_repo = maven_repo.rstrip("/")
         self.github_orgs = github_orgs
+        self._configs = {}
 
     def fetch(self, url):
         try:
@@ -520,13 +591,29 @@ class Sources:
                     return f"{org}/{name}"
         return None
 
+    def config_core(self, g, a, v):
+        """The core a module version requires in its config.xml (<require_version>), or None if unreadable."""
+        if not MODULE_ARTIFACT.search(a):
+            return None
+        spec = (self.module_config(g, a, v) or {}).get("require_version")
+        return spec if spec and "$" not in spec else None
+
     def best_compatible(self, g, a, releases, target, tries=8):
-        """Newest of the last `tries` releases whose declared core is no newer than target."""
+        """Newest of the last `tries` releases that runs on target core: (version, pom core, config.xml core,
+        java, github repo, tag).
+
+        Both must allow the target. The pom's core is what the module was built against; config.xml's
+        <require_version> is what OpenMRS enforces at startup, and may be looser or stricter.
+        """
         for v in reversed(releases[-tries:]):
             core, java, gh, tag = self.requirements(g, a, v)
-            if core_ok(core, target) is not False:
-                return v, core, java, gh, tag
-        return None, "?", "?", None, None
+            if core_ok(core, target) is False:
+                continue
+            spec = self.config_core(g, a, v)
+            if spec and version_matches(target, spec) is False:
+                continue
+            return v, core, spec, java, gh, tag
+        return None, "?", None, "?", None, None
 
     def branch_pom(self, gh, branch):
         c = self.gh_api(f"repos/{gh}/contents/pom.xml?ref={branch}")
@@ -557,6 +644,12 @@ class Sources:
             return z.read(name).decode("utf-8", "replace")
 
     def module_config(self, g, a, v):
+        key = (g, omod_artifact(a), v)
+        if key not in self._configs:
+            self._configs[key] = self._read_module_config(g, a, v)
+        return self._configs[key]
+
+    def _read_module_config(self, g, a, v):
         """Parsed config.xml of the omod for artifact a at version v, or None.
 
         Placeholders a module left unfiltered (${x}) are filled from its own pom and parent pom.
@@ -588,6 +681,56 @@ class Sources:
             xml = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), xml)
         return parse_module_config(xml)
 
+    def last_modified(self, url):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as r:
+                lm = r.headers.get("Last-Modified")
+            return datetime.datetime.strptime(lm, "%a, %d %b %Y %H:%M:%S %Z").date().isoformat() if lm else None
+        except Exception:
+            return None
+
+    def file_at(self, gh, path, ref):
+        c = self.gh_api(f"repos/{gh}/contents/{path}?ref={ref}")
+        return base64.b64decode(c["content"]).decode("utf-8", "replace") if c and "content" in c else ""
+
+    def remote_since(self, gh, path, prop, value):
+        """Date the default branch of gh started setting <prop>value</prop> in path, from GitHub's history:
+        a binary search over the file's last 100 commits, assuming the value hasn't flip-flopped."""
+        commits = self.gh_api(f"repos/{gh}/commits?path={path}&per_page=100") or []
+        pat = re.compile(rf"<{re.escape(prop)}>\s*{re.escape(value)}\s*</{re.escape(prop)}>")
+        has = lambda i: bool(pat.search(self.file_at(gh, path, commits[i]["sha"])))
+        if not commits or not has(0):
+            return None
+        lo, hi = 0, len(commits) - 1
+        if has(hi):
+            lo = hi
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lo, hi = (mid, hi) if has(mid) else (lo, mid)
+        return commits[lo]["commit"]["committer"]["date"][:10]
+
+    def published_distro(self, coord):
+        """dict(name, pins, ci, published) for a distribution published to Maven, e.g.
+        org.pih.openmrs:pihmalawi-distro[:version]. Pins come from the openmrs-distro.properties inside it,
+        keyed (kind, id). Without a version, the newest published one is read."""
+        g, a, *v = coord.split(":")
+        rel, snaps = self.versions(g, a)
+        v = v[0] if v else (max(rel + snaps, key=vkey) if rel + snaps else None)
+        if not v:
+            return None
+        url = f"{self._path(g, a)}/{v}/{a}-{v}.jar"
+        try:
+            text = self._zip_entry(url, DISTRO_FILE)
+        except Exception:
+            return None
+        pins = {(e["kind"], e["id"]): e["value"] for e in distro_entries(parse_properties_file(text))}
+        gh = self.requirements(g, a, v)[2]
+        ci = "unknown"
+        if gh:
+            default = (self.gh_api(f"repos/{gh}") or {}).get("default_branch", "master")
+            ci = self.build_result(gh, default)[0]
+        return dict(name=f"{a} {v}", pins=pins, ci=ci, published=self.last_modified(url))
+
     def build_result(self, gh, ref):
         return ci_summary(self.gh_api(f"repos/{gh}/commits/{ref}/check-runs?per_page=100"),
                           self.gh_api(f"repos/{gh}/commits/{ref}/status"))
@@ -601,11 +744,16 @@ def pick_snapshot(branches, target):
 
 # ---------- per dependency ----------
 
-def check_dependency(src, prop, g, a, cur, target, repo, others, today, settle_days):
+def check_dependency(src, e, target, repo, others, today, settle_days):
+    """Facts and a recommendation for one distro entry (from distro_entries, resolved, with `where` and
+    `since` lookups filled in by main)."""
+    g, a, cur = e["g"], e["a"], e["version"]
     releases, snaps = src.versions(g, a)
-    d = dict(prop=prop, artifact=f"{g}:{a}", current=cur, best_release=None, needs_core=None, java=None,
-             repo=None, snapshot=None, snapshot_branch=None, snapshot_core=None, since_release=None,
-             commits=[], build=None, advisory_failures=[], in_use_since=None, others=[], problem=None)
+    d = dict(key=e["key"], id=e["id"], kind=e["kind"], prop=e["prop"], defined_in=e["defined_in"],
+             declared=e["declared"], artifact=f"{g}:{a}", current=cur, best_release=None, needs_core=None,
+             needs_core_config=None, java=None, repo=None, snapshot=None, snapshot_branch=None, snapshot_core=None,
+             since_release=None, commits=[], build=None, advisory_failures=[], in_use_since=None, others=[],
+             problem=None)
     if not releases and not snaps:
         d["problem"] = "not found in the Maven repository"
         d["action"], d["reasons"], d["proposed"] = "CHECK BY HAND", [d["problem"]], cur
@@ -619,12 +767,19 @@ def check_dependency(src, prop, g, a, cur, target, repo, others, today, settle_d
         if line_snaps:
             d["snapshot"], d["snapshot_branch"] = line_snaps[-1], f"{line}.x"
     else:
-        best, core, java, gh, tag = src.best_compatible(g, a, releases, target) if releases else (None, "?", "?", None, None)
-        d.update(best_release=best, needs_core=core, java=java, repo=gh or src.guess_repo(a))
+        best, core, spec, java, gh, tag = src.best_compatible(g, a, releases, target) if releases else \
+            (None, "?", None, "?", None, None)
+        d.update(best_release=best, needs_core=core, needs_core_config=spec, java=java, repo=gh or src.guess_repo(a))
         if d["repo"]:
             pick = pick_snapshot(src.snapshot_branches(d["repo"]), target)
             if pick:
                 d["snapshot_branch"], d["snapshot"], d["snapshot_core"] = pick
+                spec = src.config_core(g, a, d["snapshot"])
+                if spec:
+                    if spec != d["snapshot_core"]:
+                        d["snapshot_core"] = f"{d['snapshot_core']}; config.xml: {spec}"
+                    if version_matches(target, spec) is False:
+                        d["problem"] = f"{d['snapshot']}'s config.xml requires core {spec}"
             elif cur.endswith("SNAPSHOT"):
                 d["problem"] = f"no master/main/N.x branch builds a SNAPSHOT that runs on core {target}"
         else:
@@ -637,25 +792,48 @@ def check_dependency(src, prop, g, a, cur, target, repo, others, today, settle_d
         if tag:
             d["commits"] = substantive_commits(src.gh_api(f"repos/{d['repo']}/compare/{tag}...{d['snapshot_branch']}"))
             d["build"], d["advisory_failures"] = src.build_result(d["repo"], d["snapshot_branch"])
-        else:
+        elif not d["problem"]:
             d["problem"] = f"release tag for {since} not found" if since else "no earlier release to compare with"
         if cur == d["snapshot"]:
-            d["in_use_since"] = in_use_since(repo, prop, cur)
+            d["in_use_since"] = e["since"]() if e.get("since") else None
         for o in others:
-            pin = o["pins"].get(module_key(g, a))
-            if pin and pin[1] == d["snapshot"]:
-                d["others"].append(dict(name=o["name"], since=in_use_since(o["path"], pin[0], pin[1]), ci=o["ci"]))
+            if o["pins"].get((e["kind"], e["id"])) == d["snapshot"]:
+                d["others"].append(dict(name=o["name"], since=None, published=o["published"], ci=o["ci"]))
     d["action"], d["reasons"], d["proposed"] = recommend(d, today, settle_days)
     return d
 
 
-def load_other(src, path):
-    gh = github_repo_of(path)
-    ci = "unknown"
-    if gh:
-        default = (src.gh_api(f"repos/{gh}") or {}).get("default_branch", "master")
-        ci = src.build_result(gh, default)[0]
-    return dict(name=gh or os.path.basename(os.path.abspath(path)), path=path, pins=pinned_versions(path), ci=ci)
+def resolve_entries(src, repo, distro_path):
+    """The distro file's entries, resolved through the pom chain, with where each version is set, whether a
+    pom declares it as a dependency, and how to find since when it has been pinned."""
+    chain = pom_chain(src, os.path.join(os.path.dirname(distro_path), "pom.xml"), repo)
+    with open(distro_path, encoding="utf-8") as f:
+        lines = parse_properties_file(f.read())
+    deps = set().union(local_dependency_props(repo), *(lv["deps"] for lv in chain))
+    out, unresolved = [], []
+    for e in distro_entries(lines):
+        r = resolve_value(e["value"], chain)
+        if r["built_here"]:
+            continue
+        if not r["version"] or "${" in r["version"]:
+            unresolved.append(e["key"])
+            continue
+        lv = chain[r["level"]] if r["level"] is not None else None
+        e.update(version=r["version"], prop=r["prop"],
+                 defined_in=(f"{lv['where']}" + (f" (github.com/{lv['gh']})" if lv["gh"] else "")) if lv
+                 else os.path.relpath(distro_path, repo),
+                 declared=r["prop"] in deps or e["kind"] == "war" or r.get("parent", False))
+        version = r["version"]
+        if lv is None:
+            needle = f"{e['key']}={version}"
+            e["since"] = lambda n=needle: in_use_since(repo, n)
+        elif lv["local"]:
+            needle = f"<{r['prop']}>{version}</{r['prop']}>"
+            e["since"] = lambda n=needle: in_use_since(repo, n)
+        elif lv["gh"]:
+            e["since"] = lambda g=lv["gh"], p=r["prop"], v=version: src.remote_since(g, "pom.xml", p, v)
+        out.append(e)
+    return out, unresolved, chain
 
 
 # ---------- output ----------
@@ -663,6 +841,9 @@ def load_other(src, path):
 def requirement_lines(reqs):
     def line(p):
         need = p["needs"].replace("org.openmrs.module.", "")
+        if p["needs"] == CORE_PACKAGE:
+            return f"  {p['prop']} {p['version']} requires core {p['spec']} in its config.xml; target is {p['have']}" + \
+                (" (can't compare)" if p["kind"] == "unknown" else "")
         if p["kind"] == "missing":
             return f"  {p['prop']} {p['version']} needs {need} {p['spec'] or ''}".rstrip() + ", which the distribution does not include"
         text = f"  {p['prop']} {p['version']} needs {need} {p['spec']}; has {p['have']}"
@@ -672,7 +853,7 @@ def requirement_lines(reqs):
             return text + (f"; its best release {p['fix']} meets it" if p.get("fix")
                            else "; no release that runs on this core meets it")
         return text
-    out = ["", "## Module requirements (require_modules in each omod's config.xml)"]
+    out = ["", "## Module requirements (require_version and require_modules in each omod's config.xml)"]
     for which, title in (("current", "Current versions"), ("proposed", "After the recommendations")):
         probs = reqs[which]
         out.append(f"{title}: " + ("all met" if not probs else f"{len(probs)} problem(s)"))
@@ -682,35 +863,48 @@ def requirement_lines(reqs):
     return out
 
 
-def text_report(core_info, rows, today, reqs=None):
-    out = [f"Core: {core_info['current']} (line {core_info['line']}); modules checked against core {core_info['target']}."]
-    if core_info["newer_lines"]:
-        lines = ", ".join(f"{k}.x (newest {v})" for k, v in core_info["newer_lines"].items())
+def text_report(info, rows, today, reqs=None):
+    core = info["core"]
+    out = [f"Distribution: {info['distro_file']}",
+           f"Core: {core['current']} (line {core['line']}); modules checked against core {core['target']}."]
+    if core["newer_lines"]:
+        lines = ", ".join(f"{k}.x (newest {v})" for k, v in core["newer_lines"].items())
         out.append(f"Newer core lines exist: {lines}. Moving to one is a separate decision (--core).")
-    if core_info["others"]:
-        out.append("Compared with: " + ", ".join(f"{o['name']} (build {o['ci']})" for o in core_info["others"]))
+    if info["others"]:
+        out.append("Compared with: " + ", ".join(f"{o['name']} (build {o['ci']})" for o in info["others"]))
+    out.append("Versions are set in: " + ", ".join(info["defined_in"]))
     out.append("")
-    cols = ("prop", "current", "best", "snap", "commits", "quiet", "action")
-    hdr = dict(prop="property", current="current", best="best release", snap="latest snapshot",
+    cols = ("key", "current", "best", "snap", "commits", "quiet", "action")
+    hdr = dict(key="distro entry", current="current", best="best release", snap="latest snapshot",
                commits="unreleased", quiet="last change", action="recommendation")
     table = []
     for d in rows:
         quiet = days_between(d["commits"][-1][0], today) if d["commits"] else None
-        table.append(dict(prop=d["prop"], current=d["current"], best=d["best_release"] or "-",
+        table.append(dict(key=d["key"], current=d["current"], best=d["best_release"] or "-",
                           snap=f"{d['snapshot']} ({d['snapshot_branch']})" if d["snapshot"] else "-",
                           commits=str(len(d["commits"])) if d["snapshot"] else "-",
                           quiet=f"{quiet}d ago" if quiet is not None else "-", action=d["action"]))
     width = {c: max(len(r[c]) for r in table + [hdr]) for c in cols}
     for r in [hdr] + table:
         out.append("  ".join(r[c].ljust(width[c]) for c in cols).rstrip())
+    if info["unresolved"]:
+        out += ["", "Could not resolve: " + ", ".join(info["unresolved"])]
+    undeclared = [d["key"] for d in rows if not d["declared"]]
+    if undeclared:
+        out += ["", "Not declared as a pom dependency (Maven vulnerability checks and the versions plugin won't see "
+                    "them): " + ", ".join(undeclared)]
     if reqs:
         out += requirement_lines(reqs)
     for d in rows:
         if not (d["commits"] or d["reasons"] or d["others"]):
             continue
-        out += ["", f"### {d['prop']}  {d['current']}  ->  {d['action']}"]
+        out += ["", f"### {d['key']}  {d['current']}  ->  {d['action']}"]
+        out.append(f"  set by {'<' + d['prop'] + '>' if d['prop'] else 'its value'} in {d['defined_in']}")
         if d["repo"] and d["needs_core"]:
-            out.append(f"  github.com/{d['repo']}  best release {d['best_release'] or '-'} (needs core {d['needs_core']}, java {d['java']})")
+            cfg = d.get("needs_core_config")
+            cfg = f"; config.xml: {cfg}" if cfg and cfg != d["needs_core"] else ""
+            out.append(f"  github.com/{d['repo']}  best release {d['best_release'] or '-'} "
+                       f"(needs core {d['needs_core']}{cfg}, java {d['java']})")
         elif d["repo"]:
             out.append(f"  github.com/{d['repo']}  best release {d['best_release'] or '-'}")
         if d["snapshot"]:
@@ -721,7 +915,7 @@ def text_report(core_info, rows, today, reqs=None):
         if d["current"] == d["snapshot"]:
             out.append(f"  in this distribution since {d['in_use_since'] or 'unknown'}")
         for o in d["others"]:
-            out.append(f"  also in {o['name']} since {o['since'] or 'unknown'} (build {o['ci']})")
+            out.append(f"  also in {o['name']} (published {o['published'] or 'unknown'}, build {o['ci']})")
         if d["reasons"]:
             out.append(f"  why: {'; '.join(d['reasons'])}")
         out += [f"    {dt} {sha} {msg}" for dt, sha, msg in d["commits"]]
@@ -730,8 +924,9 @@ def text_report(core_info, rows, today, reqs=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("repo", help="local clone of the distribution (or module) to check")
-    ap.add_argument("--compare-with", default="", help="comma-separated local clones of other distributions")
+    ap.add_argument("repo", help="local clone of the distribution (the repo holding its openmrs-distro.properties)")
+    ap.add_argument("--compare-with", default="",
+                    help="comma-separated published distributions, groupId:artifactId[:version]")
     ap.add_argument("--core", help="evaluate against this core instead of the current line's newest (a new line is a deliberate decision)")
     ap.add_argument("--settle-days", type=int, default=14,
                     help="days a snapshot must go unchanged, and be in use, before it is recommended for release")
@@ -741,34 +936,41 @@ def main():
     a = ap.parse_args()
 
     src = Sources(a.maven_repo, a.github_orgs.split(","))
-    props = read_properties(a.repo)
-    artifacts = find_artifacts(a.repo)
-    core_prop = core_property(props, artifacts)
-    if not core_prop or not props.get(core_prop):
-        ap.error("no core version found in the repo; pass --core")
-    current_core = props[core_prop]
+    distro_path = find_distro_file(a.repo)
+    if not distro_path:
+        ap.error(f"no {DISTRO_FILE} in {a.repo}: this checks distributions")
+    entries, unresolved, chain = resolve_entries(src, a.repo, distro_path)
+    war = next((e for e in entries if e["kind"] == "war"), None)
+    if not war:
+        ap.error("war.openmrs is missing or unresolved")
     core_releases, _ = src.versions(*CORE)
-    target = core_target(current_core, core_releases, a.core)
-    artifacts.setdefault(core_prop, CORE)
+    target = core_target(war["version"], core_releases, a.core)
     today = datetime.date.today()
 
-    paths = [os.path.expanduser(p.strip()) for p in a.compare_with.split(",") if p.strip()]
-    missing = [p for p in paths if not os.path.isdir(p)]
-    if missing:
-        ap.error(f"--compare-with: not a directory: {', '.join(missing)}")
-    others = [load_other(src, p) for p in paths]
-    work = [(p, g, art, props[p]) for p, (g, art) in sorted(artifacts.items()) if props.get(p)]
+    coords = [c.strip() for c in a.compare_with.split(",") if c.strip()]
+    bad = [c for c in coords if c.count(":") not in (1, 2)]
+    if bad:
+        ap.error(f"--compare-with takes groupId:artifactId[:version]: {', '.join(bad)}")
+    others = []
+    for c in coords:
+        o = src.published_distro(c)
+        if not o:
+            ap.error(f"--compare-with: could not read {DISTRO_FILE} from {c}")
+        others.append(o)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        rows = list(pool.map(lambda w: check_dependency(src, *w, target, a.repo, others, today, a.settle_days), work))
+        rows = list(pool.map(lambda e: check_dependency(src, e, target, a.repo, others, today, a.settle_days), entries))
 
-    core_info = dict(current=current_core, line=line_of(current_core), target=target,
-                     newer_lines=newer_core_lines(core_releases, current_core),
-                     others=[dict(name=o["name"], ci=o["ci"]) for o in others])
-    reqs = check_requirements(src, rows)
+    info = dict(distro_file=os.path.relpath(distro_path, a.repo),
+                defined_in=sorted({d["defined_in"] for d in rows}),
+                core=dict(current=war["version"], line=line_of(war["version"]), target=target,
+                          newer_lines=newer_core_lines(core_releases, war["version"])),
+                others=[dict(name=o["name"], ci=o["ci"], published=o["published"]) for o in others],
+                unresolved=unresolved)
+    reqs = check_requirements(src, rows, target)
     if a.json:
-        print(json.dumps(dict(date=today.isoformat(), core=core_info, dependencies=rows, requirements=reqs), indent=2))
+        print(json.dumps(dict(date=today.isoformat(), **info, dependencies=rows, requirements=reqs), indent=2))
     else:
-        print(text_report(core_info, rows, today, reqs))
+        print(text_report(info, rows, today, reqs))
 
 
 if __name__ == "__main__":

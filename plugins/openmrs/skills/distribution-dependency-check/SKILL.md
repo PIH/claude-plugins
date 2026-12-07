@@ -1,6 +1,6 @@
 ---
 name: distribution-dependency-check
-description: Use when checking or updating the dependency versions of an OpenMRS distribution or module (an openmrs-distro.properties distro, a PIH xxx-emr, pihemr, pihcore, rwandaemr, the reference application, or any omod). This covers bringing modules and OWAs up to date on the current core, moving to a newer openmrs-core release or SNAPSHOT, testing such a change (building the image, restoring a seed, backup or dump, running e2e or smoke tests), and deciding which SNAPSHOT dependencies, pinned or not, should be released and then adopted.
+description: Use when checking or updating the dependency versions of an OpenMRS distribution (a repo with an openmrs-distro.properties: a PIH xxx-emr, pihemr, rwandaemr, the reference application), including versions a distribution inherits from a parent module such as pihcore. This covers bringing modules and OWAs up to date on the current core, moving to a newer openmrs-core release or SNAPSHOT, testing such a change (building the image, restoring a seed, backup or dump, running e2e or smoke tests), and deciding which SNAPSHOT dependencies, pinned or not, should be released and then adopted.
 ---
 
 # Distribution dependency check
@@ -13,29 +13,38 @@ For one distribution, look at **every dependency's newest compatible release and
 
 **Core stays on its current maintenance line** (e.g. 2.8.x): the newest release on that line, or the line's SNAPSHOT when the distribution already pins it or the user asks for it. Moving to a newer line (2.8.x → 2.9.x, a new semver minor) is a separate decision: do it only when the user asks. The report lists newer lines so you can mention them.
 
+## What a distribution contains
+
+- **Contents:** the distribution's `openmrs-distro.properties` (`war.openmrs`, `omod.*`, `owa.*`) is the definitive list. The published distribution artifact carries the same file, with the versions filled in.
+- **Versions:** the file's `${...}` values come from pom properties: the distribution's own poms, or a parent such as pihcore for the pihemr family. **Change a version where its property is set.** For pihemr that is pihcore, not pihemr.
+- **pom dependencies** on the same properties exist so that Maven tooling (the OWASP vulnerability check, the versions plugin) sees each module. They don't define what's in the distribution. The report lists distro entries that no pom declares as a dependency, because that tooling misses them. When you add a module, add both the distro entry and the dependency.
+
 ## The report
 
 ```
-python3 -I <skill dir>/scripts/dependency_check.py <distro> [--compare-with <dir>[,<dir>...]]
+python3 -I <skill dir>/scripts/dependency_check.py <distro repo> [--compare-with <groupId:artifactId[:version]>,...]
         [--core X] [--settle-days 14] [--json]
 ```
 
 - **Before running:**
-  - Pull the distribution and every repo passed to `--compare-with`: local clones of our other distributions (for PIH: pihcore, rwandaemr, pihmalawi-emr, and so on).
-  - The script needs `gh` logged in, and takes under a minute.
-  - Use absolute paths in `--compare-with`: `~` after a comma is not expanded.
+  - Pull the distribution's repo. A parent outside the repo (e.g. pihcore) is read from Maven at the version the distribution's pom names.
+  - `--compare-with` takes our other **published** distributions, e.g. `org.pih.openmrs:pihemr-distro,org.pih.openmrs:pihmalawi-distro`. Their newest published version is read unless you give one.
+  - The script needs `gh` logged in, and takes about a minute.
 - **`--core`** checks the modules against another core: a new line, only when the user asks for it.
-- **Table:** one row per dependency, core included. Each row shows:
-  - the current version and the best release (the newest that declares core ≤ target)
+- **Table:** one row per distro entry, core included. Each row shows:
+  - the current version and the best release (the newest whose pom core and whose `config.xml` `<require_version>` both allow the target)
   - the latest SNAPSHOT that runs on the target core, and its branch (master, main or N.x)
   - the unreleased commits on that SNAPSHOT (release, CI and bot commits filtered out), and how long since the last one
   - the recommendation
 - **Details per dependency that has unreleased work:**
   - the commits, and the build result on the branch head
   - advisory checks that fail (OWASP, Dependabot, Sonar), listed beside the build but not counted against it
-  - since when this distribution has pinned the SNAPSHOT (from its git history)
-  - which `--compare-with` distributions pin that SNAPSHOT, since when, and whether their own build is green
-- **Module requirements:** each omod's `require_modules` (from the `config.xml` in its published jar), checked twice: against the versions pinned now, and against the versions after the recommendations. A snapshot to be released and moved to stands in for its release. Problems are:
+  - where the version is set (`set by <property> in <pom>`)
+  - since when this distribution has pinned the SNAPSHOT: from the git history of the pom that sets it, or from GitHub's history when that pom is a parent like pihcore
+  - which `--compare-with` distributions contain that SNAPSHOT, when they were published, and whether their own build is green
+- **Not declared as a pom dependency:** distro entries Maven tooling can't see.
+- **Module requirements:** each omod's `require_version` (core) and `require_modules`, from the `config.xml` in its published jar. Both are checked twice: against the versions pinned now, and against the versions after the recommendations. A snapshot to be released and moved to stands in for its release. Problems are:
+  - **requires core:** the module's `config.xml` doesn't allow the target core
   - **too old:** a required module is pinned below the version asked for
   - **missing:** a required module isn't in the distribution
   - **can't compare:** the module was published with an unresolved `${...}` placeholder. This is a defect in that module, not in the distribution
@@ -70,7 +79,7 @@ Whenever you state a plan, including when you are blocked and waiting on the use
 4. **Release recommendations:** which SNAPSHOTs should be released and which should wait. You recommend these; you never cut a release.
 5. **Push:** a feature branch only, after the tests pass, and only if the user asked for it.
 
-1. **Target core:** the distribution's current line, unless the user asked for another. PIH examples: the pihemr family (pihemr, zl, ces, lesotho, pihsl, pihliberia) inherits from pihcore's `pom.xml`, while pihmalawi-emr and rwandaemr pin their own. For a module, use the oldest core it must keep supporting.
+1. **Target core:** the distribution's current line, unless the user asked for another. PIH examples: the pihemr family (pihemr, zl, ces, lesotho, pihsl, pihliberia) inherits versions from pihcore's `pom.xml`, so changes go in pihcore. pihmalawi-emr and rwandaemr set their own.
 2. **Pick versions** using the table below. Check each release's Java against the repo's compiler target and the Java in the core image.
 3. **Major upgrades** (the first number changes):
    - Read the changes between the release tags: `git log --no-merges <old>..<new>`, or `gh api repos/<o>/<r>/compare/<old>...<new>`.
@@ -118,7 +127,7 @@ A clean requirements check doesn't replace the startup test: modules also fail o
 ## Boundaries
 
 - Recommend releases; never cut one. This follows the `contributing` skill: releases, pushes, PRs and posts are public steps that the user approves or runs.
-- Make version changes on a feature branch, only in the repo being updated. Push that branch, never the default branch, and only after the acceptance tests. A user's request to push covers that feature branch only.
+- Make version changes on a feature branch in the repo that sets the version: the distribution's repo, or its parent (e.g. pihcore) when the version is inherited. Use the same branch name in each repo you change, and test the distribution built against the changed parent. Push those branches, never a default branch, and only after the acceptance tests. A user's request to push covers those feature branches only.
 
 ## Common mistakes
 

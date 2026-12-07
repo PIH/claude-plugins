@@ -43,9 +43,19 @@ def commit(date, sha, msg, parents=1):
 
 
 class FakeSources(dr.Sources):
-    def __init__(self, urls=None, gh=None):
+    def __init__(self, urls=None, gh=None, configs=None, zips=None):
         super().__init__()
-        self.urls, self.gh = urls or {}, gh or {}
+        self.urls, self.gh, self.configs, self.zips = urls or {}, gh or {}, configs or {}, zips or {}
+
+    def _zip_entry(self, url, name):
+        return self.zips[(url, name)]
+
+    def last_modified(self, url):
+        return "2026-12-01" if any(u == url for u, _ in self.zips) else None
+
+    def module_config(self, g, a, v):
+        text = self.configs.get((dr.omod_artifact(a), v))
+        return dr.parse_module_config(text) if text else None
 
     def fetch(self, url):
         return self.urls.get(url)
@@ -138,55 +148,116 @@ class CommitTests(unittest.TestCase):
         self.assertEqual([m for _, _, m in dr.substantive_commits(cmp)], ["earlier", "later"])
 
 
-class RepoScanTests(unittest.TestCase):
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+DISTRO = ("name=X\nversion=${project.version}\nwar.openmrs=${openMRSVersion}\nomod.idgen=${idgenVersion}\n"
+          "omod.event=${eventVersion}\nomod.event.groupId=org.openmrs\n"
+          "omod.serialization.xstream=0.3.0\nomod.serialization.xstream.type=omod\n"
+          "omod.x=${project.parent.version}\n"
+          "owa.pwa-ic3=${icVersion}\nowa.pwa-ic3.groupId=org.pih.openmrs\nowa.pwa-ic3.type=zip\n"
+          "content.c=${project.parent.version}\n# omod.commented=${x}\nspa.core=next\nproperty.a=b\n")
+
+
+class DistroTests(unittest.TestCase):
+    """A Malawi-style repo: distro/pom.xml's parent is the root pom, which sets the versions."""
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         root = self.dir.name
-        os.makedirs(os.path.join(root, "distro"))
-        os.makedirs(os.path.join(root, "api", "target"))
-        with open(os.path.join(root, "pom.xml"), "w") as f:
-            f.write("<project><properties><openMRSVersion>2.8.11-SNAPSHOT</openMRSVersion>"
-                    "<idgenVersion>6.0.0</idgenVersion><eventVersion>4.0.0</eventVersion>"
-                    "<testutilsVersion>1.8.0</testutilsVersion></properties>"
-                    "<dependencies><dependency><groupId>org.openmrs.contrib</groupId>"
-                    "<artifactId>testutils</artifactId><version>${testutilsVersion}</version>"
-                    "</dependency></dependencies></project>")
-        with open(os.path.join(root, "distro", "pom.xml"), "w") as f:
-            f.write("<project><properties><icVersion>2.1.0</icVersion><idgenVersion>1.0</idgenVersion>"
-                    "</properties><dependencies><dependency><groupId>org.openmrs.module</groupId>"
-                    "<artifactId>idgen-api</artifactId><version>${idgenVersion}</version></dependency>"
-                    "</dependencies></project>")
-        with open(os.path.join(root, "api", "target", "pom.xml"), "w") as f:
-            f.write("<project><properties><ignored>1</ignored></properties></project>")
-        with open(os.path.join(root, "distro", "openmrs-distro.properties"), "w") as f:
-            f.write("war.openmrs=${openMRSVersion}\nomod.idgen=${idgenVersion}\n"
-                    "omod.event=${eventVersion}\nomod.event.groupId=org.openmrs\n"
-                    "omod.serialization.xstream.type=omod\n"
-                    "owa.pwa-ic3=${icVersion}\nowa.pwa-ic3.groupId=org.pih.openmrs\nowa.pwa-ic3.type=zip\n"
-                    "# omod.commented=${x}\nspa.core=next\n")
+        write(f"{root}/pom.xml", "<project><artifactId>x-emr</artifactId><version>9.4.0-SNAPSHOT</version>"
+              "<properties><openMRSVersion>2.8.11-SNAPSHOT</openMRSVersion><idgenVersion>6.0.0</idgenVersion>"
+              "<eventVersion>${eventRelease}</eventVersion><eventRelease>4.0.0</eventRelease>"
+              "<icVersion>2.1.0</icVersion><testutilsVersion>1.8.0</testutilsVersion></properties>"
+              "<dependencies><dependency><artifactId>testutils</artifactId><version>${testutilsVersion}</version>"
+              "</dependency></dependencies></project>")
+        write(f"{root}/api/pom.xml", "<project><dependencies><dependency><artifactId>idgen-api</artifactId>"
+              "<version>${idgenVersion}</version></dependency></dependencies></project>")
+        write(f"{root}/distro/pom.xml", "<project><parent><groupId>org.pih</groupId><artifactId>x-emr</artifactId>"
+              "<version>9.4.0-SNAPSHOT</version></parent><artifactId>x-distro</artifactId></project>")
+        write(f"{root}/distro/openmrs-distro.properties", DISTRO)
+        write(f"{root}/distro/target/openmrs-distro.properties", "war.openmrs=1")
 
     def tearDown(self):
         self.dir.cleanup()
 
-    def test_read_properties_prefers_root_and_skips_target(self):
-        props = dr.read_properties(self.dir.name)
-        self.assertEqual(props["idgenVersion"], "6.0.0")
-        self.assertEqual(props["icVersion"], "2.1.0")
-        self.assertNotIn("ignored", props)
+    def test_distro_entries_are_war_omods_and_owas(self):
+        entries = dr.distro_entries(dr.parse_properties_file(DISTRO))
+        self.assertEqual([(e["key"], e["g"], e["a"]) for e in entries], [
+            ("war.openmrs", "org.openmrs.api", "openmrs-api"),
+            ("omod.idgen", "org.openmrs.module", "idgen-omod"),
+            ("omod.event", "org.openmrs", "event-omod"),
+            ("omod.serialization.xstream", "org.openmrs.module", "serialization.xstream-omod"),
+            ("omod.x", "org.openmrs.module", "x-omod"),
+            ("owa.pwa-ic3", "org.pih.openmrs", "pwa-ic3")])
 
-    def test_pinned_versions(self):
-        pins = dr.pinned_versions(self.dir.name)
-        self.assertEqual(pins[dr.module_key(*dr.CORE)], ("openMRSVersion", "2.8.11-SNAPSHOT"))
-        self.assertEqual(pins[("org.openmrs.module", "idgen")], ("idgenVersion", "6.0.0"))
+    def test_find_distro_file_skips_build_output(self):
+        self.assertEqual(dr.find_distro_file(self.dir.name),
+                         os.path.join(self.dir.name, "distro", "openmrs-distro.properties"))
 
-    def test_find_artifacts_maps_properties_to_coordinates(self):
-        found = dr.find_artifacts(self.dir.name)
-        self.assertEqual(found["openMRSVersion"], ("org.openmrs.api", "openmrs-api"))
-        self.assertEqual(found["idgenVersion"], ("org.openmrs.module", "idgen-omod"))  # distro file beats idgen-api
-        self.assertEqual(found["eventVersion"], ("org.openmrs", "event-omod"))
-        self.assertEqual(found["icVersion"], ("org.pih.openmrs", "pwa-ic3"))
-        self.assertEqual(found["testutilsVersion"], ("org.openmrs.contrib", "testutils"))
-        self.assertNotIn("x", found)
+    def test_resolve_entries_through_the_local_pom_chain(self):
+        entries, unresolved, chain = dr.resolve_entries(FakeSources(), self.dir.name,
+                                                        dr.find_distro_file(self.dir.name))
+        self.assertEqual([lv["where"] for lv in chain], ["distro/pom.xml", "pom.xml"])
+        got = {e["key"]: (e["version"], e["prop"], e["defined_in"], e["declared"]) for e in entries}
+        self.assertEqual(got, {
+            "war.openmrs": ("2.8.11-SNAPSHOT", "openMRSVersion", "pom.xml", True),
+            "omod.idgen": ("6.0.0", "idgenVersion", "pom.xml", True),
+            "omod.event": ("4.0.0", "eventVersion", "pom.xml", False),
+            "omod.serialization.xstream": ("0.3.0", None, "distro/openmrs-distro.properties", False),
+            "owa.pwa-ic3": ("2.1.0", "icVersion", "pom.xml", False)})
+        self.assertEqual(unresolved, [])
+
+    def test_remote_parent_sets_the_versions(self):
+        """A pihemr-style repo: distro/pom.xml's parent is pihcore, published to Maven."""
+        root = self.dir.name
+        write(f"{root}/distro/pom.xml", "<project><parent><groupId>org.openmrs.module</groupId>"
+              "<artifactId>pihcore</artifactId><version>2.2.0-SNAPSHOT</version><relativePath/></parent>"
+              "<artifactId>pihemr-distro</artifactId><properties><pihcoreVersion>${project.parent.version}"
+              "</pihcoreVersion></properties></project>")
+        write(f"{root}/distro/openmrs-distro.properties",
+              "war.openmrs=${openMRSVersion}\nomod.pihcore=${pihcoreVersion}\nomod.idgen=${idgenVersion}\n")
+        src = FakeSources(urls={f"{REPO}/org/openmrs/module/pihcore/2.2.0-SNAPSHOT/pihcore-2.2.0-SNAPSHOT.pom":
+                                "<project><artifactId>pihcore</artifactId><version>2.2.0-SNAPSHOT</version>"
+                                "<scm><url>https://github.com/PIH/openmrs-module-pihcore</url></scm>"
+                                "<properties><openMRSVersion>2.8.11-SNAPSHOT</openMRSVersion>"
+                                "<idgenVersion>6.0.0</idgenVersion></properties>"
+                                "<dependencies><dependency><version>${idgenVersion}</version></dependency>"
+                                "</dependencies></project>"})
+        entries, _, chain = dr.resolve_entries(src, root, f"{root}/distro/openmrs-distro.properties")
+        self.assertEqual([(lv["where"], lv["local"], lv["gh"]) for lv in chain], [
+            ("distro/pom.xml", True, None),
+            ("org.openmrs.module:pihcore:2.2.0-SNAPSHOT", False, "PIH/openmrs-module-pihcore")])
+        got = {e["key"]: (e["version"], e["prop"], e["defined_in"], e["declared"]) for e in entries}
+        pihcore = "org.openmrs.module:pihcore:2.2.0-SNAPSHOT (github.com/PIH/openmrs-module-pihcore)"
+        self.assertEqual(got, {"war.openmrs": ("2.8.11-SNAPSHOT", "openMRSVersion", pihcore, True),
+                               "omod.pihcore": ("2.2.0-SNAPSHOT", "pihcoreVersion", "distro/pom.xml", True),
+                               "omod.idgen": ("6.0.0", "idgenVersion", pihcore, True)})
+
+    def test_remote_since_binary_searches_the_pom_history(self):
+        gh = "PIH/openmrs-module-pihcore"
+        dates = ["2026-12-05", "2026-11-20", "2026-11-12", "2026-11-01", "2026-10-01"]
+        values = ["3.6.0-SNAPSHOT"] * 3 + ["3.5.1"] * 2
+        api = {f"repos/{gh}/commits?path=pom.xml&per_page=100":
+               [{"sha": f"s{i}", "commit": {"committer": {"date": f"{d}T00:00:00Z"}}} for i, d in enumerate(dates)]}
+        for i, v in enumerate(values):
+            api[f"repos/{gh}/contents/pom.xml?ref=s{i}"] = b64pom(f"<emrapiVersion>{v}</emrapiVersion>")
+        src = FakeSources(gh=api)
+        self.assertEqual(src.remote_since(gh, "pom.xml", "emrapiVersion", "3.6.0-SNAPSHOT"), "2026-11-12")
+        self.assertIsNone(src.remote_since(gh, "pom.xml", "emrapiVersion", "9.9.9"))
+
+    def test_published_distro_reads_its_properties_file(self):
+        base = f"{REPO}/org/pih/openmrs/pihemr-distro"
+        src = FakeSources(urls={f"{base}/maven-metadata.xml": metadata("3.7.0", "3.8.0-SNAPSHOT")},
+                          zips={(f"{base}/3.8.0-SNAPSHOT/pihemr-distro-3.8.0-SNAPSHOT.jar", "openmrs-distro.properties"):
+                                "war.openmrs=2.8.11-SNAPSHOT\nomod.emrapi=3.6.0-SNAPSHOT\n"})
+        o = src.published_distro("org.pih.openmrs:pihemr-distro")
+        self.assertEqual((o["name"], o["published"], o["ci"]), ("pihemr-distro 3.8.0-SNAPSHOT", "2026-12-01", "unknown"))
+        self.assertEqual(o["pins"], {("war", "openmrs-core"): "2.8.11-SNAPSHOT", ("omod", "emrapi"): "3.6.0-SNAPSHOT"})
+        self.assertIsNone(src.published_distro("org.pih.openmrs:missing-distro"))
 
 
 def b64pom(text):
@@ -200,9 +271,24 @@ class SourcesTests(unittest.TestCase):
             f"{base}/3.0.0/x-omod-3.0.0.pom": pom("3.0.0"),
             f"{base}/2.5.0/x-omod-2.5.0.pom": pom("2.8.0", scm_repo="openmrs/openmrs-module-x", tag="2.5.0"),
         })
-        best, core, _, gh, tag = src.best_compatible("org.openmrs.module", "x-omod", ["2.4.0", "2.5.0", "3.0.0"],
-                                                     "2.8.11-SNAPSHOT")
+        best, core, _, _, gh, tag = src.best_compatible("org.openmrs.module", "x-omod", ["2.4.0", "2.5.0", "3.0.0"],
+                                                        "2.8.11-SNAPSHOT")
         self.assertEqual((best, core, gh, tag), ("2.5.0", "2.8.0", "openmrs/openmrs-module-x", "2.5.0"))
+
+    def test_best_compatible_needs_both_pom_and_config_xml_to_allow_the_core(self):
+        base = f"{REPO}/org/openmrs/module/x-omod"
+        src = FakeSources(urls={
+            f"{base}/2.6.0/x-omod-2.6.0.pom": pom("2.9.0", scm_repo="o/x"),
+            f"{base}/2.5.0/x-omod-2.5.0.pom": pom("2.8.0", scm_repo="o/x"),
+            f"{base}/2.4.0/x-omod-2.4.0.pom": pom("2.7.0", scm_repo="o/x"),
+        }, configs={("x-omod", "2.6.0"): config_xml("x", {}, core="1.9.9"),
+                    ("x-omod", "2.5.0"): config_xml("x", {}, core="2.4.0 - 2.7.*"),
+                    ("x-omod", "2.4.0"): config_xml("x", {}, core="1.11.3, 1.10.2 - 1.10.*")})
+        rel = ["2.4.0", "2.5.0", "2.6.0"]
+        self.assertEqual(src.best_compatible("org.openmrs.module", "x-omod", rel, "2.8.11-SNAPSHOT")[:3],
+                         ("2.4.0", "2.7.0", "1.11.3, 1.10.2 - 1.10.*"))
+        src.configs = {}
+        self.assertEqual(src.best_compatible("org.openmrs.module", "x-omod", rel, "2.8.11")[:3], ("2.5.0", "2.8.0", None))
 
     def test_requirements_reads_core_from_parent_pom(self):
         g = f"{REPO}/org/openmrs/module"
@@ -250,20 +336,21 @@ def module_sources(commits, build="success"):
 
 
 class CheckDependencyTests(unittest.TestCase):
-    def check(self, src, cur, others=(), target="2.8.11-SNAPSHOT"):
-        with tempfile.TemporaryDirectory() as not_a_repo:
-            return dr.check_dependency(src, "xVersion", "org.openmrs.module", "x-omod", cur, target,
-                                       not_a_repo, list(others), TODAY, 14)
+    def check(self, src, cur, others=(), target="2.8.11-SNAPSHOT", since=None):
+        e = dict(key="omod.x", id="x", kind="omod", g="org.openmrs.module", a="x-omod", version=cur, prop="xVersion",
+                 defined_in="pom.xml", declared=True, since=lambda: since)
+        return dr.check_dependency(src, e, target, "/nonexistent", list(others), TODAY, 14)
 
     def test_snapshot_on_maintenance_branch_others_run_it(self):
         src = module_sources([commit("2026-09-01", "a", "LUI-214: safeguard"), commit("2026-11-01", "b", "LUI-222")])
-        others = [dict(name="PIH/pihcore", path="/nonexistent", ci="success",
-                       pins={("org.openmrs.module", "x"): ("xVersion", "2.3.0-SNAPSHOT")})]
+        others = [dict(name="pihemr-distro 3.8.0-SNAPSHOT", published="2026-12-01", ci="success",
+                       pins={("omod", "x"): "2.3.0-SNAPSHOT"})]
         d = self.check(src, "2.1.0", others)
         self.assertEqual((d["best_release"], d["snapshot"], d["snapshot_branch"], d["since_release"]),
                          ("2.2.0", "2.3.0-SNAPSHOT", "2.x", "2.2.0"))
         self.assertEqual(d["advisory_failures"], ["OWASP Dependency Check"])
-        self.assertEqual(d["others"], [dict(name="PIH/pihcore", since=None, ci="success")])
+        self.assertEqual(d["others"], [dict(name="pihemr-distro 3.8.0-SNAPSHOT", since=None, published="2026-12-01",
+                                            ci="success")])
         self.assertEqual(d["action"], "UPGRADE to 2.2.0 NOW; RELEASE 2.3.0-SNAPSHOT, THEN MOVE TO IT")
 
     def test_running_the_snapshot_with_nothing_unreleased_pins_the_release(self):
@@ -272,11 +359,17 @@ class CheckDependencyTests(unittest.TestCase):
 
     def test_report_shows_table_and_details(self):
         src = module_sources([commit("2026-11-30", "b", "LUI-222: portlets")], build="failure")
-        d = self.check(src, "2.3.0-SNAPSHOT")
+        d = self.check(src, "2.3.0-SNAPSHOT", since="2026-11-01")
         self.assertEqual(d["action"], "KEEP 2.3.0-SNAPSHOT; WAIT TO RELEASE")
-        core = dict(current="2.8.11-SNAPSHOT", line="2.8", target="2.8.11-SNAPSHOT", newer_lines={"2.9": "2.9.1"},
-                    others=[])
-        out = dr.text_report(core, [d], TODAY)
+        self.assertEqual(d["in_use_since"], "2026-11-01")
+        d["declared"] = False
+        info = dict(distro_file="distro/openmrs-distro.properties", defined_in=["pom.xml"], others=[], unresolved=[],
+                    core=dict(current="2.8.11-SNAPSHOT", line="2.8", target="2.8.11-SNAPSHOT",
+                              newer_lines={"2.9": "2.9.1"}))
+        out = dr.text_report(info, [d], TODAY)
+        self.assertIn("set by <xVersion> in pom.xml", out)
+        self.assertIn("Not declared as a pom dependency (Maven vulnerability checks and the versions plugin won't see "
+                      "them): omod.x", out)
         self.assertIn("Newer core lines exist: 2.9.x (newest 2.9.1). Moving to one is a separate decision (--core).", out)
         self.assertIn("2.3.0-SNAPSHOT (2.x)", out)
         self.assertIn("why: snapshot build is failure; last change 7 day(s) ago (< 14)", out)
@@ -291,9 +384,9 @@ class CheckDependencyTests(unittest.TestCase):
                                   commit("2026-10-01", "a", "TRUNK-6842: fix")]},
                               f"repos/{dr.CORE_REPO}/commits/2.8.x/check-runs?per_page=100": {"check_runs": [
                                   {"name": "build", "status": "completed", "conclusion": "success"}]}})
-        with tempfile.TemporaryDirectory() as d:
-            row = dr.check_dependency(src, "openMRSVersion", *dr.CORE, "2.8.11-SNAPSHOT", "2.8.11-SNAPSHOT", d, [],
-                                      TODAY, 14)
+        e = dict(key="war.openmrs", id="openmrs-core", kind="war", g=dr.CORE[0], a=dr.CORE[1],
+                 version="2.8.11-SNAPSHOT", prop="openMRSVersion", defined_in="pom.xml", declared=True, since=None)
+        row = dr.check_dependency(src, e, "2.8.11-SNAPSHOT", "/nonexistent", [], TODAY, 14)
         self.assertEqual((row["best_release"], row["snapshot"], row["snapshot_branch"], row["since_release"]),
                          ("2.8.10", "2.8.11-SNAPSHOT", "2.8.x", "2.8.10"))
         self.assertEqual(row["action"], "RELEASE 2.8.11-SNAPSHOT, THEN PIN THE RELEASE")
@@ -370,14 +463,15 @@ class GitAndCiTests(unittest.TestCase):
                     f.write(f"<xVersion>{v}</xVersion>")
                 git("add", "pom.xml", date=date)
                 git("commit", "-q", "-m", v, date=date)
-            self.assertEqual(dr.in_use_since(d, "xVersion", "1.1.0-SNAPSHOT"), "2026-03-01")
-            self.assertIsNone(dr.in_use_since(d, "xVersion", "9.9.9-SNAPSHOT"))
+            self.assertEqual(dr.in_use_since(d, "<xVersion>1.1.0-SNAPSHOT</xVersion>"), "2026-03-01")
+            self.assertIsNone(dr.in_use_since(d, "<xVersion>9.9.9-SNAPSHOT</xVersion>"))
 
 
-def config_xml(id_, requires, package=None):
+def config_xml(id_, requires, package=None, core=None):
     reqs = "".join(f'<require_module version="{v}">\n  {p}\n</require_module>' if v else
                    f"<require_module>{p}</require_module>" for p, v in requires.items())
     return (f"<module><id>{id_}</id><package>{package or 'org.openmrs.module.' + id_}</package>"
+            + (f"<require_version>{core}</require_version>" if core else "") +
             f"<require_modules>{reqs}</require_modules>"
             f'<aware_of_modules><aware_of_module version="1.0">org.openmrs.module.other</aware_of_module></aware_of_modules></module>')
 
@@ -394,7 +488,7 @@ class RequirementTests(unittest.TestCase):
     def test_parse_module_config(self):
         cfg = dr.parse_module_config(config_xml("coreapps", {"org.openmrs.module.appframework": "2.17.0",
                                                              "org.openmrs.module.idgen": None}))
-        self.assertEqual(cfg, dict(id="coreapps", package="org.openmrs.module.coreapps",
+        self.assertEqual(cfg, dict(id="coreapps", package="org.openmrs.module.coreapps", require_version=None,
                                    requires={"org.openmrs.module.appframework": "2.17.0",
                                              "org.openmrs.module.idgen": None}))
         self.assertEqual(dr.parse_module_config("<module/>")["requires"], {})
@@ -414,10 +508,9 @@ class RequirementTests(unittest.TestCase):
         self.assertTrue(m("1.2.3", "1.0.0-SNAPSHOT - 1.9.0"))
         self.assertIsNone(m("3.6.0", "${webservicesRestVersion}"))
 
-    def test_omod_artifact_and_module_key(self):
+    def test_omod_artifact(self):
         self.assertEqual([dr.omod_artifact(a) for a in ("x-omod", "x-api", "webservices.rest-omod-common")],
                          ["x-omod", "x-omod", "webservices.rest-omod"])
-        self.assertEqual(dr.module_key("g", "x-api"), dr.module_key("g", "x-omod"))
 
     def test_requirement_problems(self):
         versions = {"org.openmrs.module.coreapps": ("coreappsVersion", "4.0.0"),
@@ -432,6 +525,16 @@ class RequirementTests(unittest.TestCase):
             ("org.openmrs.module.idgen", "missing", None),
             ("org.openmrs.module.uicommons", "unknown", "3.2.0")])
 
+    def test_core_required_in_config_xml(self):
+        versions = {"org.openmrs.module.a": ("aVersion", "1.0"), "org.openmrs.module.b": ("bVersion", "1.0")}
+        configs = {("org.openmrs.module.a", "1.0"): dr.parse_module_config(config_xml("a", {}, core="2.9.0")),
+                   ("org.openmrs.module.b", "1.0"): dr.parse_module_config(config_xml("b", {}, core="2.2.1"))}
+        probs = dr.requirement_problems(versions, configs, "2.8.11-SNAPSHOT")
+        self.assertEqual([(p["prop"], p["kind"], p["spec"]) for p in probs], [("aVersion", "core", "2.9.0")])
+        out = "\n".join(dr.requirement_lines(dict(current=probs, proposed=[], unread=[])))
+        self.assertIn("aVersion 1.0 requires core 2.9.0 in its config.xml; target is 2.8.11-SNAPSHOT", out)
+        self.assertEqual(dr.requirement_problems(versions, configs), [])
+
     def test_check_requirements_compares_current_and_proposed_sets(self):
         class Src:
             configs = {("x-omod", "1.0.0"): config_xml("x", {"org.openmrs.module.y": "2.0.0"}),
@@ -442,21 +545,21 @@ class RequirementTests(unittest.TestCase):
             def module_config(self, g, a, v):
                 text = self.configs.get((a, v))
                 return dr.parse_module_config(text) if text else None
-        rows = [dict(prop="xVersion", artifact="org.openmrs.module:x-omod", current="1.0.0", proposed="2.0.0",
+        rows = [dict(id="x", kind="omod", artifact="org.openmrs.module:x-omod", current="1.0.0", proposed="2.0.0",
                      best_release="2.0.0"),
-                dict(prop="yVersion", artifact="org.openmrs.module:y-omod", current="2.0.0", proposed="2.0.0",
+                dict(id="y", kind="omod", artifact="org.openmrs.module:y-omod", current="2.0.0", proposed="2.0.0",
                      best_release="2.0.0"),
-                dict(prop="openMRSVersion", artifact=":".join(dr.CORE), current="2.8.10", proposed="2.8.10",
+                dict(id="openmrs-core", kind="war", artifact=":".join(dr.CORE), current="2.8.10", proposed="2.8.10",
                      best_release="2.8.10"),
-                dict(prop="owaVersion", artifact="org.pih:some-owa", current="1", proposed="1", best_release="1")]
+                dict(id="some-owa", kind="owa", artifact="org.pih:some-owa", current="1", proposed="1", best_release="1")]
         reqs = dr.check_requirements(Src(), rows)
         self.assertEqual(reqs["current"], [])
         self.assertEqual([(p["prop"], p["spec"], p["have"], p["kind"]) for p in reqs["proposed"]],
-                         [("xVersion", "3.0.0", "2.0.0", "too old")])
+                         [("x", "3.0.0", "2.0.0", "too old")])
         self.assertEqual(reqs["unread"], [])
         out = "\n".join(dr.requirement_lines(reqs))
         self.assertIn("Current versions: all met", out)
-        self.assertIn("xVersion 2.0.0 needs y 3.0.0; has 2.0.0; no release that runs on this core meets it", out)
+        self.assertIn("x 2.0.0 needs y 3.0.0; has 2.0.0; no release that runs on this core meets it", out)
         rows[1]["best_release"] = "3.1.0"
         reqs = dr.check_requirements(Src(), rows)
         self.assertIn("its best release 3.1.0 meets it", "\n".join(dr.requirement_lines(reqs)))
@@ -517,11 +620,14 @@ class ModuleConfigTests(unittest.TestCase):
         RangeHandler.files = {"/org/openmrs/module/s-omod/0.3.0/s-omod-0.3.0.omod": jar(
             config_xml=config_xml("s", {"org.openmrs.module.b": "${bVersion}", "org.openmrs.module.c": "${cVersion}"}))}
         base = "/org/openmrs/module"
-        src = FakeSources(urls={
+        class PomSources(dr.Sources):
+            def fetch(self, url):
+                return self.urls.get(url)
+        src = PomSources(self.repo)
+        src.urls = {
             f"{self.repo}{base}/s-omod/0.3.0/s-omod-0.3.0.pom":
                 pom(parent=("org.openmrs.module", "s", "0.3.0")) + "<properties><bVersion>2.0</bVersion></properties>",
-            f"{self.repo}{base}/s/0.3.0/s-0.3.0.pom": "<properties><cVersion>3.0</cVersion></properties>"})
-        src.maven_repo = self.repo
+            f"{self.repo}{base}/s/0.3.0/s-0.3.0.pom": "<properties><cVersion>3.0</cVersion></properties>"}
         cfg = src.module_config("org.openmrs.module", "s-omod", "0.3.0")
         self.assertEqual(cfg["requires"], {"org.openmrs.module.b": "2.0", "org.openmrs.module.c": "3.0"})
 
