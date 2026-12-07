@@ -19,6 +19,7 @@ Type this in Claude Code, then start a new session:
 | **Skill: `contributing`** | Loads automatically when you design, change, review, backport or release code in openmrs-core, a core module (for example emrapi, fhir2, coreapps, htmlformentry, appointments) or an `@openmrs/esm-*` app. It also loads when PIH work is about to add logic generic enough to belong upstream. |
 | **Skill: `pitfalls`** | Loads automatically when you write, change or review code in openmrs-core, an OpenMRS module (backend or O3 frontend app) or a Bahmni core module, or review a PR or diff there. It holds 99 categories of recurring OpenMRS mistakes (Liquibase, Hibernate, queries, services, REST/FHIR, security, tests and more) across 13 area files, so Claude avoids them when writing and catches them when reviewing. |
 | **Skill: `review-pr`** | Reviews a colleague's pull request against its ticket. Run `/openmrs:review-pr <PR link or owner/repo#N> [ticket]`, or just ask (for example "take a look at PR 123 in emrapi"). It checks that the PR does what the ticket asks, follows the `contributing` rules, avoids the `pitfalls` mistakes and passes CI, then drafts the review for you to approve. |
+| **Skill: `dependency-review`** | Loads automatically when you upgrade openmrs-core in a distribution or module, bring its module versions up to date, or ask which SNAPSHOT dependencies are overdue for a release. It picks each module's newest release that runs on the target core, checks major upgrades and core changes against what the repo uses, tests the way the repo's CI does, and ranks the snapshots worth releasing. Its script (`scripts/dependency_report.py <repo>`) prints the facts: best compatible release, latest snapshot, required core and Java, and each snapshot's unreleased commits, with an OVERDUE flag. |
 
 ## What it does
 
@@ -82,6 +83,8 @@ Good additions to the skill:
 - **Updates to the module lists** when a module is added to or dropped from the PIH distro.
 
 To add a new mistake to `pitfalls`, put it in the right area file under `skills/pitfalls/references/` with public references only (published tickets, commits and advisories), and keep each area file under 150 lines. If the mistake is mechanical enough to detect in a diff, also add a check to `skills/pitfalls/scripts/review_diff.py` with a fixture in `scripts/tests`. Run the tests with `cd plugins/openmrs/skills/pitfalls/scripts && python3 -m unittest discover -s tests`.
+
+The `dependency-review` script's tests run with `python3 -I -m unittest discover -s plugins/openmrs/skills/dependency-review/scripts -p 'test_*.py'`. They use no network.
 
 Don't add things the skill looks up live, such as versions, module lists from the distros, or reviewer names.
 

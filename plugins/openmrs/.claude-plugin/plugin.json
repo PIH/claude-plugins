@@ -1,7 +1,7 @@
 {
   "name": "openmrs",
-  "version": "0.4.1",
-  "description": "Rules for working in OpenMRS core and the shared core modules: keep shared code generic and FHIR-based, avoid breaking changes, follow the OpenMRS and Bahmni contribution process, backport and release the way PIH needs, check code and PR reviews against known OpenMRS mistakes, and review a colleague's PR against its ticket.",
+  "version": "0.5.0",
+  "description": "Rules for working in OpenMRS core and the shared core modules: keep shared code generic and FHIR-based, avoid breaking changes, follow the OpenMRS and Bahmni contribution process, backport and release the way PIH needs, check code and PR reviews against known OpenMRS mistakes, keep a distribution's or module's dependencies up to date with core and flag SNAPSHOTs overdue for release, and review a colleague's PR against its ticket.",
   "author": {
     "name": "Partners In Health"
   },
@@ -17,6 +17,10 @@
     "liquibase",
     "hibernate",
     "code-review",
-    "pull-request"
+    "pull-request",
+    "dependencies",
+    "upgrade",
+    "snapshot",
+    "release"
   ]
 }
