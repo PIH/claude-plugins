@@ -53,7 +53,9 @@ import zipfile
 API = 'https://api.openconceptlab.org'
 PIH = '/orgs/PIH/sources/PIH/'
 INTERNAL_TYPES = {'Q-AND-A', 'CONCEPT-SET'}
-DB_SNAPSHOT_URL = ('https://raw.githubusercontent.com/PIH/openmrs-module-pihcore/master/'
+# Pinned to the last pihcore commit that has the file: UHM-7898 (70bf5523, 2026-12-15) removed it from master.
+DB_SNAPSHOT_URL = ('https://raw.githubusercontent.com/PIH/openmrs-module-pihcore/'
+                   '490e7646625fdd15add999b59721ed85fb311b31/'
                    'api/src/test/resources/event/openmrs.sql')
 DB_SNAPSHOT_CACHE = os.path.expanduser('~/.cache/ocl/pihcore-openmrs.sql')
 UUID_RE = re.compile(r'[0-9A-Za-z-]{36}')
