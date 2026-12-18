@@ -75,7 +75,8 @@ A release that OpenMRS can't import stops the EMR from starting on every server 
 
 Claude runs a read-only check on every concept changed since the last release, and tells you in plain language what it finds. It looks for:
 
-- **Name clashes:** a concept name whose ID is already used by a different concept on PIH servers, which would make the import fail. These are often names that were removed long ago and that OCL no longer shows. Claude checks them against a copy of a PIH database. The first time, it downloads about 33 MB.
+- **Duplicate name IDs:** two PIH concepts whose names share an ID, which would make the import fail.
+- **Name IDs servers already have:** a name whose ID was already used on a different concept in any earlier PIH release, or before PIH moved to OCL. That includes names deleted long ago, which OCL no longer shows. This is what broke releases 1.8.47–1.8.50. The list of earlier names is kept in PIH/pihemr (`scripts/ocl-name-uuid-history.tsv`) and updated by the Action with each release.
 - **Mappings to missing concepts:** a mapping whose concept, or whose answer or set member, isn't in PIH (for example, because the concept was deleted from OCL). The import fails on each one.
 
 If it finds a problem, Claude explains it and offers a fix, which it shows you before making any change. Release only once the check comes back clean.
@@ -86,7 +87,7 @@ This catches the problems we know about, not every possible import error. If you
 
 **Then it test-loads the release on a real OpenMRS database.** The release check only catches problems we already know about, so the Action (and Claude, when you ask it to put a release into the distro) also starts the ZL EMR with the new export on a copy of the nightly ZL seed database and checks that the import finished without errors. It takes about 5–10 minutes; tick *Skip the load test* in the Action, or tell Claude to skip it, when you can't wait. The PR says when it was skipped. The test is pihemr's `scripts/ocl-load-test.sh`.
 
-Developers can run the check directly: `python3 -I plugins/ocl/skills/ocl-search/scripts/ocl_release_check.py --unreleased`. Add `--since <version>` to check against an older release (e.g. `--since 1.8.46` reproduces the 1.8.47 failure), or use `--export <zip> --baseline <older zip>` to check an export the way the Action does. `--list-checks` lists the checks; the script's header explains how to add or retire one.
+Developers can run the check directly: `python3 -I plugins/ocl/skills/ocl-search/scripts/ocl_release_check.py --unreleased`. Add `--since <version>` to check against an older release, or use `--export <zip> --baseline <older zip>` to check an export the way the Action does. `--list-checks` lists the checks; the script's header explains how to add or retire one.
 
 ## Staying up to date
 

@@ -34,13 +34,14 @@ def self_map(mid, cid):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.db = {}  # fake DB snapshot: name uuid -> (concept uuid, name, locale, voided)
-        self._orig_db, self._orig_tok = rc.load_db_snapshot, rc.token
-        rc.load_db_snapshot = lambda refresh=False: self.db
+        self._orig_tok = rc.token
         rc.token = lambda: None  # no network
+        self._orig_index = rc.NAME_INDEX_URL
+        rc.NAME_INDEX_URL = self.name_index([('unrelated-name', 'unrelated-concept', '1', '1.0.0', 'Other')])
 
     def tearDown(self):
-        rc.load_db_snapshot, rc.token = self._orig_db, self._orig_tok
+        rc.token = self._orig_tok
+        rc.NAME_INDEX_URL = self._orig_index
         self.tmp.cleanup()
 
     def export(self, name, version, concepts, mappings, as_zip=False):
@@ -54,6 +55,13 @@ class Base(unittest.TestCase):
                 json.dump(d, f)
         return path
 
+    def name_index(self, rows, name='index.tsv'):
+        """An ocl_name_index.py file: rows of (name uuid, concept uuid, PIH id, first seen, name)."""
+        path = os.path.join(self.tmp.name, name)
+        with open(path, 'w') as f:
+            f.write('# header\n' + ''.join('\t'.join(r) + '\n' for r in rows))
+        return path
+
     def run_check(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -62,33 +70,82 @@ class Base(unittest.TestCase):
 
 
 class NameUuids(Base):
-    def test_clash_with_db_snapshot_is_an_error(self):
-        self.db['NAME-U-1'] = ('OTHER-CONCEPT', 'Old name', 'en', True)
-        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('New', 'NAME-U-1')])], [self_map('m1', '20001')])
-        code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
-        self.assertEqual(code, 1)
-        self.assertIn('name-clash', out)
-        self.assertIn('(voided)', out)
-
-    def test_same_concept_in_db_is_fine(self):
-        self.db['NAME-U-1'] = ('C1', 'New', 'en', False)
-        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('New', 'NAME-U-1')])], [])
+    def test_distinct_name_uuids_are_fine(self):
+        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('A', 'U1')]), concept('20002', 'C2', [('B', 'U2')])], [])
         code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
         self.assertEqual(code, 0)
-
-    def test_handled_clash_is_only_a_warning(self):
-        u = next(iter(rc.HANDLED_NAME_CLASHES))
-        self.db[u] = ('OTHER', 'Old', 'en', True)
-        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('New', u)])], [])
-        code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
-        self.assertEqual(code, 0)
-        self.assertIn('name-clash-handled', out)
 
     def test_same_name_uuid_on_two_concepts(self):
         e = self.export('e.json', '1.0', [concept('20001', 'C1', [('A', 'DUP')]), concept('20002', 'C2', [('B', 'DUP')])], [])
         code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
         self.assertEqual(code, 1)
         self.assertIn('dup-name-uuid', out)
+
+
+class NameUuidHistory(Base):
+    """UHM-9656 / UHM-9724: PIH 21797 was cloned from CIEL and kept CIEL's name uuids. One of them was already on
+    servers as a name of 13277, voided in 2022, so OCL couldn't show it, and the import of 1.8.47-1.8.50 failed."""
+
+    PAS_NAME = '7159BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+    C13277 = '71107aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+
+    def setUp(self):
+        super().setUp()
+        self.index = self.name_index([
+            (self.PAS_NAME.lower(), self.C13277, '13277', 'MDS Medication-136', 'P-aminosalicylic acid'),
+            ('n-kept', 'c-kept', '20001', '1.8.1', 'Kept'),
+        ], 'history.tsv')
+        self.clone = concept('21797', 'NEW-21797-UUID', [('P-aminosalicylic acid', self.PAS_NAME)])
+
+    def test_uhm_9656_clone_reusing_a_voided_name_uuid_is_an_error(self):
+        ctx, _ = rc.load_export(self.export('1.8.47.json', '1.8.47', [self.clone], []), None)
+        ctx.name_index_source = self.index
+        findings = rc.check_name_uuid_history(ctx)
+        self.assertEqual([(f['kind'], f['concept'], f['severity']) for f in findings],
+                         [('name-uuid-used-before', '21797', 'error')])
+        self.assertIn('PIH 13277', findings[0]['message'])
+        self.assertIn('MDS Medication-136', findings[0]['message'])
+
+    def test_uhm_9656_through_the_command_line_with_baseline(self):
+        old = self.export('1.8.46.json', '1.8.46', [concept('20001', 'C-KEPT', [('Kept', 'N-KEPT')])], [])
+        new = self.export('1.8.47.zip', '1.8.47', [concept('20001', 'C-KEPT', [('Kept', 'N-KEPT')]), self.clone],
+                          [self_map('m1', '21797')], as_zip=True)
+        code, out, _ = self.run_check('--export', new, '--baseline', old, '--name-index', self.index,
+                                      '--fail-on', 'error')
+        self.assertEqual(code, 1, out)
+        self.assertIn('name-uuid-history/name-uuid-used-before', out)
+        self.assertIn('Checked 1 concept(s)', out)
+
+    def test_name_already_shipped_on_this_concept_is_not_reported_again(self):
+        # Once 1.8.50 is in the history, 21797 has the name too: pihemr#776 freed the uuid on servers, and later edits
+        # to 21797 must not keep failing on it.
+        index = self.name_index([
+            (self.PAS_NAME.lower(), self.C13277, '13277', 'MDS Medication-136', 'P-aminosalicylic acid'),
+            (self.PAS_NAME.lower(), 'new-21797-uuid', '21797', '1.8.50', 'P-aminosalicylic acid')], 'after.tsv')
+        ctx, _ = rc.load_export(self.export('1.8.51.json', '1.8.51', [self.clone], []), None)
+        ctx.name_index_source = index
+        self.assertEqual(rc.check_name_uuid_history(ctx), [])
+
+    def test_same_concept_with_a_new_uuid_is_a_warning(self):
+        index = self.name_index([('n-kept', 'old-uuid-of-20001', '20001', '1.6.26', 'Kept')], 'moved.tsv')
+        ctx, _ = rc.load_export(self.export('e.json', '1.9', [concept('20001', 'NEW-UUID', [('Kept', 'N-KEPT')])], []),
+                                None)
+        ctx.name_index_source = index
+        self.assertEqual([(f['kind'], f['severity']) for f in rc.check_name_uuid_history(ctx)],
+                         [('concept-uuid-changed', 'warning')])
+
+    def test_names_staying_on_their_own_concept_are_fine(self):
+        same = concept('20001', 'C-KEPT', [('Kept, renamed', 'N-KEPT'), ('Brand new', 'N-NEW')])
+        code, out, _ = self.run_check('--export', self.export('e.json', '1.9', [same], []), '--checks',
+                                      'name-uuid-history', '--name-index', self.index, '--fail-on', 'error')
+        self.assertEqual(code, 0, out)
+
+    def test_unreadable_index_means_the_check_could_not_run(self):
+        e = self.export('e.json', '1.9', [self.clone], [])
+        for bad in (os.path.join(self.tmp.name, 'missing.tsv'), self.name_index([], 'empty.tsv')):
+            code, _, err = self.run_check('--export', e, '--checks', 'name-uuid-history', '--name-index', bad)
+            self.assertEqual(code, 2, bad)
+            self.assertIn('could not run', err)
 
 
 class MissingConcepts(Base):
@@ -149,21 +206,20 @@ class MissingConcepts(Base):
         orig = rc.get
         rc.get = fake_get
         self.addCleanup(lambda: setattr(rc, 'get', orig))
-        ctx = rc.load_live(['21895'], 'test', False)
+        ctx = rc.load_live(['21895'], 'test')
         findings = rc.check_missing_concepts(ctx)
         self.assertEqual([f['kind'] for f in findings], ['from-missing'])
 
 
 class BaselineAndOutput(Base):
     def test_baseline_limits_scope_to_changed_concepts(self):
-        self.db['OLD-CLASH'] = ('OTHER', 'Old', 'en', True)
-        unchanged = concept('20001', 'C1', [('Known problem', 'OLD-CLASH')])
-        old = self.export('old.json', '1.0', [unchanged], [])
-        new = self.export('new.zip', '1.1', [unchanged, concept('20002', 'C2', [('New one', 'N2')])],
+        unchanged = [concept('20001', 'C1', [('Known problem', 'OLD-DUP')]), concept('20003', 'C3', [('Same', 'OLD-DUP')])]
+        old = self.export('old.json', '1.0', unchanged, [])
+        new = self.export('new.zip', '1.1', unchanged + [concept('20002', 'C2', [('New one', 'N2')])],
                           [self_map('m2', '20002')], as_zip=True)
         md = os.path.join(self.tmp.name, 'summary.md')
         code, out, _ = self.run_check('--export', new, '--baseline', old, '--fail-on', 'error', '--summary-md', md)
-        self.assertEqual(code, 0, out)  # 20001's clash is old, so not checked
+        self.assertEqual(code, 0, out)  # the 20001/20003 duplicate is old, so not checked
         self.assertIn('Checked 1 concept(s)', out)
         with open(md) as f:
             self.assertIn('no errors', f.read())
