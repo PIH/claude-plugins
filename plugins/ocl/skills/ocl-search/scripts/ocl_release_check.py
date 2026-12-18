@@ -8,9 +8,9 @@ from CHECKS. Each finding has a severity:
   warning  wrong or odd in OCL, but harmless to servers. Report only.
 
 Checks (see --list-checks):
-  name-uuids      UHM-9656. Concept name uuids already used by another concept in PIH databases (incl. voided names,
-                  which OCL can't see), or by two PIH concepts. Compared against a PIH database snapshot: the pihcore
-                  test DB (openmrs.sql, from 2023), downloaded once and cached in ~/.cache/ocl/.
+  name-uuids      UHM-9656. Concept name uuids used by two PIH concepts. Clashes with names already on a server's
+                  database (e.g. voided names, which OCL can't see) depend on each server's history, so they aren't
+                  checked here: the pihemr load test and each server's import catch those.
   missing-concepts  1.8.66. Mappings (retired ones too) whose from concept, or whose Q-AND-A / CONCEPT-SET target, is
                   not in PIH, e.g. because the concept was deleted from OCL but its mappings were only retired. The
                   OpenMRS import fails on each one.
@@ -38,9 +38,7 @@ This script is also run by the PIH/pihemr "Update OCL export" GitHub Action, whi
 main branch. Keep these options and exit statuses working, or update that workflow at the same time.
 """
 import argparse
-import csv
 import datetime
-import io
 import json
 import os
 import re
@@ -53,10 +51,6 @@ import zipfile
 API = 'https://api.openconceptlab.org'
 PIH = '/orgs/PIH/sources/PIH/'
 INTERNAL_TYPES = {'Q-AND-A', 'CONCEPT-SET'}
-DB_SNAPSHOT_URL = ('https://raw.githubusercontent.com/PIH/openmrs-module-pihcore/master/'
-                   'api/src/test/resources/event/openmrs.sql')
-DB_SNAPSHOT_CACHE = os.path.expanduser('~/.cache/ocl/pihcore-openmrs.sql')
-UUID_RE = re.compile(r'[0-9A-Za-z-]{36}')
 SEVERITY = {'warning': 1, 'error': 2}
 PROBE_MISSES = 10        # --unreleased: consecutive missing ids before probing for unindexed new items stops
 INDEX_LAG_MINUTES = 20   # --unreleased: warn if the newest change is more recent than this
@@ -125,9 +119,8 @@ def sort_key(cid):
 class Context:
     """What's being checked. `concepts`/`mappings` hold everything loaded; `scope` is the concept ids to report on."""
 
-    def __init__(self, concepts, mappings, scope, live, label, refresh_snapshot=False):
+    def __init__(self, concepts, mappings, scope, live, label):
         self.concepts, self.mappings, self.scope, self.live, self.label = concepts, mappings, set(scope), live, label
-        self.refresh_snapshot = refresh_snapshot
         self.by_from = {}
         for m in mappings:
             self.by_from.setdefault(m['from_concept_code'], []).append(m)
@@ -146,7 +139,7 @@ def all_mappings_from(cid):
         page += 1
 
 
-def load_live(ids, label, refresh):
+def load_live(ids, label):
     concepts, mappings = {}, []
     for cid in ids:
         c = get_or_none(f'{PIH}concepts/{urllib.parse.quote(cid)}/?includeMappings=true&verbose=true')
@@ -157,7 +150,7 @@ def load_live(ids, label, refresh):
             mappings.extend(own)
             have = {m['id'] for m in own}
         mappings.extend(m for m in all_mappings_from(cid) if m['id'] not in have)
-    return Context(concepts, mappings, ids, True, label, refresh)
+    return Context(concepts, mappings, ids, True, label)
 
 
 def probe_new(kind, after_id, misses=PROBE_MISSES):
@@ -227,7 +220,7 @@ def read_export(path):
         return json.load(f)
 
 
-def load_export(path, baseline, refresh):
+def load_export(path, baseline):
     d = read_export(path)
     concepts = {c['id']: c for c in d['concepts']}
     scope = set(concepts) | {m['from_concept_code'] for m in d['mappings']}  # incl. mappings of deleted concepts
@@ -239,65 +232,12 @@ def load_export(path, baseline, refresh):
         scope = {cid for cid, c in concepts.items() if old_c.get(cid) != (c.get('version'), c.get('retired'))}
         scope |= {m['from_concept_code'] for m in d['mappings'] if old_m.get(m['id']) != (m.get('version'), m.get('retired'))}
         label += f" (concepts changed since {b.get('id', '?')})"
-    return Context(concepts, d['mappings'], scope, False, label, refresh), d.get('id')
+    return Context(concepts, d['mappings'], scope, False, label), d.get('id')
 
 
 # ---------------------------------------------------------------- check: name-uuids
 
-def load_db_snapshot(refresh=False):
-    """{name_uuid: (db_concept_uuid, name, locale, voided)} from the pihcore test DB dump."""
-    if refresh or not os.path.exists(DB_SNAPSHOT_CACHE):
-        os.makedirs(os.path.dirname(DB_SNAPSHOT_CACHE), exist_ok=True)
-        print(f'Downloading PIH DB snapshot to {DB_SNAPSHOT_CACHE} (about 33 MB)...', file=sys.stderr)
-        urllib.request.urlretrieve(DB_SNAPSHOT_URL, DB_SNAPSHOT_CACHE)
-    with open(DB_SNAPSHOT_CACHE, encoding='utf-8', errors='replace') as f:
-        sql = f.read()
-
-    def rows(table):
-        for blk in re.findall(r'INSERT INTO `%s` VALUES (.*?);\n' % table, sql, re.S):
-            cur, depth, quoted, esc = '', 0, False, False
-            for ch in blk:
-                if quoted:
-                    cur += ch
-                    if esc:
-                        esc = False
-                    elif ch == '\\':
-                        esc = True
-                    elif ch == "'":
-                        quoted = False
-                    continue
-                if ch == "'":
-                    quoted = True
-                    cur += ch
-                elif ch == '(' and depth == 0:
-                    depth, cur = 1, ''
-                elif ch == ')' and depth == 1:
-                    depth = 0
-                    yield next(csv.reader(io.StringIO(cur), quotechar="'", escapechar='\\'))
-                elif depth:
-                    cur += ch
-
-    concept_uuid = {r[0]: r[-1] for r in rows('concept')}
-    names = {}
-    # concept_name columns: concept_name_id, concept_id, name, locale, locale_preferred, creator,
-    # date_created, concept_name_type, voided, voided_by, date_voided, void_reason, uuid, ...
-    for r in rows('concept_name'):
-        uuid = next((x for x in r[12:] if UUID_RE.fullmatch(x or '')), None)
-        if uuid:
-            names[uuid] = (concept_uuid.get(r[1]), r[2], r[3], r[8] == '1')
-    return names
-
-
-# Clashes with the DB snapshot that servers no longer have, because a distro change frees the uuid first.
-# These are reported as warnings, with the reason. Add an entry when you fix a clash that way.
-HANDLED_NAME_CLASHES = {
-    '7159BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB':
-        'freed on servers by pihemr liquibase changeset 20261105-free-pas-name-uuid-for-ocl-import (UHM-9656)',
-}
-
-
 def check_name_uuids(ctx):
-    db = load_db_snapshot(ctx.refresh_snapshot)
     owner = {}  # name uuid -> concept id, across everything loaded
     for cid, c in ctx.concepts.items():
         for n in c.get('names') or []:
@@ -317,16 +257,6 @@ def check_name_uuids(ctx):
                 findings.append({'check': 'name-uuids', 'kind': 'dup-name-uuid', 'severity': 'error', 'concept': cid,
                                  'message': f"PIH {cid} name '{n['name']}' uuid {u} is also used by PIH {', '.join(others)}. "
                                             'The OpenMRS import will fail.'})
-            hit = db.get(u)
-            if hit and hit[0] != c.get('external_id'):
-                where = (f"PIH {cid} name '{n['name']}' ({n.get('locale')}) uuid {u} is already on another concept "
-                         f"({hit[0]}) in PIH databases, as '{hit[1]}'{' (voided)' if hit[3] else ''}.")
-                if u in HANDLED_NAME_CLASHES:
-                    findings.append({'check': 'name-uuids', 'kind': 'name-clash-handled', 'severity': 'warning',
-                                     'concept': cid, 'message': f'{where} Handled: {HANDLED_NAME_CLASHES[u]}.'})
-                else:
-                    findings.append({'check': 'name-uuids', 'kind': 'name-clash', 'severity': 'error', 'concept': cid,
-                                     'message': f'{where} The OpenMRS import WILL FAIL.'})
     return findings
 
 
@@ -381,7 +311,7 @@ def check_missing_concepts(ctx):
 
 CHECKS = {
     # name: (function, one-line description). Add new checks here; remove ones that are no longer needed.
-    'name-uuids': (check_name_uuids, 'concept name uuids that clash with PIH databases or other PIH concepts (UHM-9656)'),
+    'name-uuids': (check_name_uuids, 'concept name uuids used by two PIH concepts (UHM-9656)'),
     'missing-concepts': (check_missing_concepts, 'mappings whose from concept, or answer/set-member target, is not in PIH '
                                                  '(1.8.66)'),
 }
@@ -417,7 +347,6 @@ def main(argv=None):
     p.add_argument('--checks', default=','.join(CHECKS), help=f'comma-separated (default: {",".join(CHECKS)})')
     p.add_argument('--fail-on', choices=['error', 'warning', 'never'], default='never')
     p.add_argument('--summary-md', metavar='FILE')
-    p.add_argument('--refresh-snapshot', action='store_true', help='re-download the PIH DB snapshot')
     p.add_argument('--json', action='store_true')
     a = p.parse_args(argv)
 
@@ -438,12 +367,12 @@ def main(argv=None):
             cutoff, ids, notes = changed_since(version)
             print(f'Checking {len(ids)} PIH concept(s) changed since {version} ({cutoff[:16]}Z): '
                   f'{" ".join(ids) or "(none)"}', file=sys.stderr)
-            ctx = load_live(ids, f'changed in the live PIH source since {version}', a.refresh_snapshot)
+            ctx = load_live(ids, f'changed in the live PIH source since {version}')
             ctx.notes = notes
         elif a.export:
-            ctx, _ = load_export(a.export, a.baseline, a.refresh_snapshot)
+            ctx, _ = load_export(a.export, a.baseline)
         else:
-            ctx = load_live(a.concept, 'PIH ' + ' '.join(a.concept), a.refresh_snapshot)
+            ctx = load_live(a.concept, 'PIH ' + ' '.join(a.concept))
         findings = []
         for name in checks:
             findings.extend(CHECKS[name][0](ctx))

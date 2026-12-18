@@ -34,13 +34,11 @@ def self_map(mid, cid):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.db = {}  # fake DB snapshot: name uuid -> (concept uuid, name, locale, voided)
-        self._orig_db, self._orig_tok = rc.load_db_snapshot, rc.token
-        rc.load_db_snapshot = lambda refresh=False: self.db
+        self._orig_tok = rc.token
         rc.token = lambda: None  # no network
 
     def tearDown(self):
-        rc.load_db_snapshot, rc.token = self._orig_db, self._orig_tok
+        rc.token = self._orig_tok
         self.tmp.cleanup()
 
     def export(self, name, version, concepts, mappings, as_zip=False):
@@ -62,27 +60,10 @@ class Base(unittest.TestCase):
 
 
 class NameUuids(Base):
-    def test_clash_with_db_snapshot_is_an_error(self):
-        self.db['NAME-U-1'] = ('OTHER-CONCEPT', 'Old name', 'en', True)
-        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('New', 'NAME-U-1')])], [self_map('m1', '20001')])
-        code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
-        self.assertEqual(code, 1)
-        self.assertIn('name-clash', out)
-        self.assertIn('(voided)', out)
-
-    def test_same_concept_in_db_is_fine(self):
-        self.db['NAME-U-1'] = ('C1', 'New', 'en', False)
-        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('New', 'NAME-U-1')])], [])
+    def test_distinct_name_uuids_are_fine(self):
+        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('A', 'U1')]), concept('20002', 'C2', [('B', 'U2')])], [])
         code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
         self.assertEqual(code, 0)
-
-    def test_handled_clash_is_only_a_warning(self):
-        u = next(iter(rc.HANDLED_NAME_CLASHES))
-        self.db[u] = ('OTHER', 'Old', 'en', True)
-        e = self.export('e.json', '1.0', [concept('20001', 'C1', [('New', u)])], [])
-        code, out, _ = self.run_check('--export', e, '--checks', 'name-uuids', '--fail-on', 'error')
-        self.assertEqual(code, 0)
-        self.assertIn('name-clash-handled', out)
 
     def test_same_name_uuid_on_two_concepts(self):
         e = self.export('e.json', '1.0', [concept('20001', 'C1', [('A', 'DUP')]), concept('20002', 'C2', [('B', 'DUP')])], [])
@@ -149,21 +130,20 @@ class MissingConcepts(Base):
         orig = rc.get
         rc.get = fake_get
         self.addCleanup(lambda: setattr(rc, 'get', orig))
-        ctx = rc.load_live(['21895'], 'test', False)
+        ctx = rc.load_live(['21895'], 'test')
         findings = rc.check_missing_concepts(ctx)
         self.assertEqual([f['kind'] for f in findings], ['from-missing'])
 
 
 class BaselineAndOutput(Base):
     def test_baseline_limits_scope_to_changed_concepts(self):
-        self.db['OLD-CLASH'] = ('OTHER', 'Old', 'en', True)
-        unchanged = concept('20001', 'C1', [('Known problem', 'OLD-CLASH')])
-        old = self.export('old.json', '1.0', [unchanged], [])
-        new = self.export('new.zip', '1.1', [unchanged, concept('20002', 'C2', [('New one', 'N2')])],
+        unchanged = [concept('20001', 'C1', [('Known problem', 'OLD-DUP')]), concept('20003', 'C3', [('Same', 'OLD-DUP')])]
+        old = self.export('old.json', '1.0', unchanged, [])
+        new = self.export('new.zip', '1.1', unchanged + [concept('20002', 'C2', [('New one', 'N2')])],
                           [self_map('m2', '20002')], as_zip=True)
         md = os.path.join(self.tmp.name, 'summary.md')
         code, out, _ = self.run_check('--export', new, '--baseline', old, '--fail-on', 'error', '--summary-md', md)
-        self.assertEqual(code, 0, out)  # 20001's clash is old, so not checked
+        self.assertEqual(code, 0, out)  # the 20001/20003 duplicate is old, so not checked
         self.assertIn('Checked 1 concept(s)', out)
         with open(md) as f:
             self.assertIn('no errors', f.read())
