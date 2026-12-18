@@ -126,8 +126,8 @@ The response is keyed by expression, each with a `status` and a `bundle` listing
 ```bash
 python3 -I <this skill's base directory>/scripts/ocl_release_check.py --concept <new PIH ids…>
 ```
-It's read-only and reads the token from the file. It runs every check, including `name-uuids`, which compares the new concepts' name UUIDs against a PIH database (see "Other clone behavior" below; the first run downloads a snapshot of about 33 MB to `~/.cache/ocl/`). Each finding is an `ERROR` (fix before releasing) or a `WARNING` (report only):
-- **`name-uuids/name-clash` / `name-uuids/dup-name-uuid` (errors):** must be fixed before the next release, because the OpenMRS import will fail. Propose giving that name a new UUID (workflow 3). A `name-clash-handled` warning means the clash is already fixed on servers (e.g. by a distro Liquibase changeset); it's listed in `HANDLED_NAME_CLASHES` in the script.
+It's read-only and reads the token from the file. It runs every check. Each finding is an `ERROR` (fix before releasing) or a `WARNING` (report only):
+- **`name-uuids/dup-name-uuid` (error):** two PIH concepts share a name UUID. Fix it before the next release, because the OpenMRS import will fail. Propose giving that name a new UUID (workflow 3).
 
 **Old `$clone` bugs (fixed by OCL on 2026-11-17).** Before then, `$clone` rewrote copied mappings (Jira UHM-9636, [ocl_issues#3012](https://github.com/OpenConceptLab/ocl_issues/issues/3012) and [#3013](https://github.com/OpenConceptLab/ocl_issues/issues/3013), fixed by oclapi2#995). Concepts cloned before that date can still show it, in OCL and in exports:
 - copied mappings whose `from_source_url` is CIEL;
@@ -145,7 +145,7 @@ None of these affect OpenMRS: the importer uses `to_source_name` + code and `to_
 - Names keep their CIEL name UUIDs (`…BBBB`). PIH's auto-UUID for names isn't applied.
   - **But this can break the OpenMRS import.** A PIH server may already hold that UUID on another concept's name, often one voided years ago that OCL no longer shows. The import then fails with `Duplicate entry '…BBBB' for key 'concept_name_uuid_index'`. The failed concept's mappings fail too, Initializer aborts the OCL load, and pihcore won't start.
   - **It has happened.** Releases 1.8.47–1.8.50 broke this way (Jira UHM-9656): PIH 21797, cloned from CIEL 81457, reused CIEL name UUIDs that PIH servers had on 13277.
-  - **OCL can't detect it.** The release check's `name-uuids` check compares against a 2023 snapshot of a PIH database (the pihcore test DB), which catches most cases.
+  - **OCL can't detect it, and neither can the release check.** Whether a UUID clashes depends on each server's own history (older databases hold more voided names), so no single database copy can answer it. The pihemr "Update OCL export" Action load-tests each new export on a real OpenMRS database before opening its PR, which catches clashes with that database.
   - **Possible prevention:** give cloned names fresh UUIDs right after cloning. Nothing at PIH is known to rely on names keeping CIEL's UUIDs, but that's a convention for the dictionary maintainers to decide, so only offer it.
 - All CIEL locales come along (nl, vi, ru, pt_BR, …), not only en/es/fr/ht.
 

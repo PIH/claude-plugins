@@ -75,7 +75,7 @@ A release that OpenMRS can't import stops the EMR from starting on every server 
 
 Claude runs a read-only check on every concept changed since the last release, and tells you in plain language what it finds. It looks for:
 
-- **Name clashes:** a concept name whose ID is already used by a different concept on PIH servers, which would make the import fail. These are often names that were removed long ago and that OCL no longer shows. Claude checks them against a copy of a PIH database. The first time, it downloads about 33 MB.
+- **Duplicate name IDs:** two PIH concepts whose names share an ID, which would make the import fail.
 - **Mappings to missing concepts:** a mapping whose concept, or whose answer or set member, isn't in PIH (for example, because the concept was deleted from OCL). The import fails on each one.
 
 If it finds a problem, Claude explains it and offers a fix, which it shows you before making any change. Release only once the check comes back clean.
